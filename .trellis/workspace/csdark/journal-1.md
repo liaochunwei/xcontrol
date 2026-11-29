@@ -189,3 +189,9 @@
 **方法教训**：集成测试"卡死 vs 失败"是两类问题，卡死先采样别猜；失败先看暂存残留（chrome 文件 = 真实剪贴板污染的直接物证）。TMPDIR 排查用 `python3 -c tempfile.gettempdir()`——macOS 是 /var/folders 不是 /tmp（空目录假象浪费一轮）。
 
 **遗留**：win/x11 平台面——Windows 无实机做不了；X11 需工作机切 Xorg 会话评估（KDE 支持）。DMG 已重打（19:03，含修复）。
+
+## 2026-11-29 部署排障：旧 deb 抢占 mDNS 压低协商版本（用户报"托盘无菜单"）
+
+用户装 DMG 后复制文件无托盘菜单——排查：Mac 安装版正常监听 + 活跃连接，但协商 **minor=1**（文件域门控全关）。对端 192.168.1.62 = 工作机 wlan0，跑的是 **11-25 旧 deb**（/usr/bin/xcontrol-app，systemd 用户服务）。用户确认不用 deb → 打新 AppImage + 直接跑 target/release 同源二进制（systemd-run --user 托管）。端到端验证：minor=2、文件通道就绪、announce→pending 全链路 ✓。
+
+**踩坑三个**：①AppImage runtime 下载抖动 → 本机 curl + `--runtime-file` 打包；②systemd-run `--setenv` 不传则无 Wayland 环境静默退场；③AppImageLauncher binfmt 拦截无头启动卡死（unit active 无进程）。修复要点：`pkill -x` 清旧实例 + reset-failed 清卡死单元。教训已回写 platform-code.md #5/#6。

@@ -146,7 +146,6 @@ impl WaylandClipboard {
         })
     }
 
-    /// 启动 data-control 监听线程（与 `self` 共享变化计数；docs/04 §4 Wayland
     /// 写入文件引用清单（FR-7.3 挂板面，docs/05 §0.2；2026-11-27 b-平台补齐）：
     /// URI 列表（行分隔 `file://` URL）→ `text/uri-list` mime **直通**（零转换，
     /// 同 PNG 路径——模块文档）。
@@ -203,9 +202,13 @@ impl WaylandClipboard {
         &mut self,
         max_entries: usize,
     ) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
+        const MAX_URI_LIST_BYTES: u64 = 4 * 1024 * 1024;
+        let cap = (max_entries as u64)
+            .saturating_mul(4096)
+            .clamp(64 * 1024, MAX_URI_LIST_BYTES);
         let bytes = match Self::paste_bytes(
             PasteMimeType::Specific(MIME_URI_LIST),
-            u64::MAX,
+            cap,
             "clipboard-read-file-urls",
         ) {
             Ok(bytes) => bytes,
@@ -242,6 +245,7 @@ impl WaylandClipboard {
         Ok(Some(paths))
     }
 
+    /// 启动 data-control 监听线程（与 `self` 共享变化计数；docs/04 §4 Wayland
     /// 监听路径）。
     ///
     /// # Errors
@@ -506,8 +510,15 @@ pub struct ClipChange {
 /// 生命周期：[`WaylandWatcher::stop`]（显式）或 `Drop`（兜底）都是
 /// `CancelHandle::cancel()` → join——**drop 后线程必然退出，无泄漏**；连接死亡
 /// （compositor 退出）时 `next_event` 返回 Err，线程自行退出。
+///
+/// # Sync（2026-11-30）
+/// `std::sync::mpsc::Receiver` 非 Sync，而消费方（app 层 `SharedClipboardHolder`）
+/// 把 watcher 装进 `OnceLock` 静态槽（要求 Sync）——wayland feature 编译错误
+/// E0277（Linux 实机打包暴露；Mac 无 wayland 依赖树，本地编译不了该组合）。
+/// receiver 用 Mutex 包（编译器可证 Sync；crate forbid(unsafe_code) 红线，
+/// 不走 unsafe impl）。实际访问仍独占（drain 是 `&mut self`），锁无竞争。
 pub struct WaylandWatcher {
-    receiver: Receiver<ClipChange>,
+    receiver: std::sync::Mutex<Receiver<ClipChange>>,
     cancel_handle: Option<CancelHandle>,
     worker: Option<JoinHandle<()>>,
 }
@@ -545,7 +556,7 @@ impl WaylandWatcher {
         })?;
 
         Ok(Self {
-            receiver,
+            receiver: std::sync::Mutex::new(receiver),
             cancel_handle: Some(cancel_handle),
             worker: Some(worker),
         })
@@ -562,7 +573,11 @@ impl WaylandWatcher {
 
     /// 非阻塞拉取自上次调用以来积累的变化事件（无事件时 `out` 不变）。
     pub fn drain(&mut self, out: &mut Vec<ClipChange>) {
-        while let Ok(event) = self.receiver.try_recv() {
+        let receiver = self
+            .receiver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Ok(event) = receiver.try_recv() {
             out.push(event);
         }
     }

@@ -5,7 +5,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use xcontrol_proto::{decode_ctrl, decode_clip, decode_frame, InputEvent};
+use xcontrol_proto::{InputEvent, decode_clip, decode_ctrl, decode_file, decode_frame};
 
 fuzz_target!(|data: &[u8]| {
     // 逐帧解码直到耗尽或首个违规；任意字节流不得 panic。
@@ -18,6 +18,7 @@ fuzz_target!(|data: &[u8]| {
                 let _ = InputEvent::decode(frame.header.kind, frame.payload);
                 let _ = decode_ctrl(frame.header.kind, frame.payload);
                 let _ = decode_clip(frame.header.kind, frame.payload);
+                let _ = decode_file(frame.header.kind, frame.payload);
             }
             Err(_violation) => break, // 截断/越界：协议违规，调用方断开
         }

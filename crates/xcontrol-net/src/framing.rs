@@ -151,7 +151,6 @@ pub async fn read_frame_resync<R: AsyncRead + Unpin>(
         if header_filled < HEADER_LEN {
             continue;
         }
-        header_filled = 0;
         // 候选帧头：len ∈ 1..=MAX_PACKET_LEN（0 与越界都不可信）。
         if let Ok(len) = decode_header(&header) {
             // 可信候选：读出该帧载荷并返回（解密失败由调用方处置——
@@ -161,6 +160,9 @@ pub async fn read_frame_resync<R: AsyncRead + Unpin>(
             reader.read_exact(out).await.map_err(io_failed)?;
             return Ok(len);
         }
+        // 真正逐字节滑窗：左移 1 字节，保留后 3 字节与下一字节组成新窗口。
+        header.copy_within(1.., 0);
+        header_filled = HEADER_LEN - 1;
     }
     Err(NetError::FrameInvalid)
 }

@@ -71,13 +71,20 @@ pub enum Admission {
     },
 }
 
-/// per-peer 状态（`record_success` 后整体移除）。
+/// 限速表最大保留 peer 数（防轮换 IP 耗尽内存）。
+const MAX_TRACKED_PEERS: usize = 4096;
+/// 单 peer 允许同时在途的握手数上限（允许控制+剪贴板+文件三通道同批建连，同时阻断单 IP 并发爆破绕过）。
+const MAX_INFLIGHT_PER_PEER: u32 = 4;
+
+/// per-peer 状态（`record_success` 且无在途后整体移除）。
 #[derive(Debug, Clone, Copy, Default)]
 struct PeerState {
     failures: u32,
     last_failure: Option<Instant>,
     /// 当前退避到期时刻（None = 不在退避中）。
     backoff_until: Option<Instant>,
+    /// 当前正在进行中的并发握手数。
+    in_flight: u32,
 }
 
 /// per-peer 握手限速器（泛型键：M1 回环用 peer id；M2/M3 绑定来源 IP）。
@@ -133,6 +140,7 @@ impl<K: Eq + std::hash::Hash> HandshakeThrottle<K> {
 
     /// 记录一次失败握手：计数 +1；达到阈值起按 2^n 指数退避（封顶 [`MAX_BACKOFF`]）。
     pub fn record_failure(&mut self, peer: K, now: Instant) {
+        self.evict_if_full(now);
         let state = self.peers.entry(peer).or_default();
         state.failures = state.failures.saturating_add(1);
         state.last_failure = Some(now);
@@ -143,9 +151,80 @@ impl<K: Eq + std::hash::Hash> HandshakeThrottle<K> {
         }
     }
 
+    /// 服务端准入并登记在途握手（防单 IP 并发爆破绕过失败计数）。
+    pub fn try_begin_handshake(&mut self, peer: K, now: Instant) -> Admission
+    where
+        K: Clone,
+    {
+        let admission = self.admit(&peer, now);
+        if !matches!(admission, Admission::Allowed) {
+            return admission;
+        }
+        self.evict_if_full(now);
+        let state = self.peers.entry(peer).or_default();
+        if state.in_flight >= MAX_INFLIGHT_PER_PEER {
+            return Admission::Cooldown {
+                retry_after: self.config.min_interval,
+            };
+        }
+        state.in_flight = state.in_flight.saturating_add(1);
+        Admission::Allowed
+    }
+
+    /// 结束一次在途握手（配对 [`Self::try_begin_handshake`]）。
+    pub fn end_handshake(&mut self, peer: &K) {
+        let remove = if let Some(state) = self.peers.get_mut(peer) {
+            state.in_flight = state.in_flight.saturating_sub(1);
+            state.in_flight == 0 && state.failures == 0
+        } else {
+            false
+        };
+        if remove {
+            self.peers.remove(peer);
+        }
+    }
+
     /// 记录一次成功握手：清空该 peer 的全部状态（docs/02 §3.2 窗口重置）。
     pub fn record_success(&mut self, peer: &K) {
-        self.peers.remove(peer);
+        let remove = if let Some(state) = self.peers.get_mut(peer) {
+            state.failures = 0;
+            state.last_failure = None;
+            state.backoff_until = None;
+            state.in_flight == 0
+        } else {
+            true
+        };
+        if remove {
+            self.peers.remove(peer);
+        }
+    }
+
+    /// 超容量时淘汰已过期且无在途握手的记录，防内存无限增长。
+    fn evict_if_full(&mut self, now: Instant) {
+        if self.peers.len() < MAX_TRACKED_PEERS {
+            return;
+        }
+        let min_interval = self.config.min_interval;
+        self.peers.retain(|_, state| {
+            state.in_flight > 0
+                || state.backoff_until.is_some_and(|until| now < until)
+                || state
+                    .last_failure
+                    .is_some_and(|last| now < last + min_interval)
+        });
+        if self.peers.len() >= MAX_TRACKED_PEERS {
+            // 极端情况下仍满：清理无在途握手的记录腾出空间。
+            let mut removed = 0usize;
+            let target = MAX_TRACKED_PEERS / 4;
+            self.peers.retain(|_, state| {
+                if state.in_flight == 0 && removed < target {
+                    removed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
     }
 
     /// 该 peer 当前连续失败计数（观测/测试用）。

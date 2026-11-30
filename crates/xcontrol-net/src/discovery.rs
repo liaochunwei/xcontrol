@@ -195,6 +195,9 @@ pub fn parse_cidr(cidr: &str) -> Option<(Ipv4Addr, u8)> {
 #[must_use]
 pub fn cidr_contains(cidr: (Ipv4Addr, u8), ip: Ipv4Addr) -> bool {
     let (base, prefix) = cidr;
+    if prefix > 32 {
+        return false;
+    }
     let p = u32::from(prefix);
     let mask = u32::MAX.checked_shl(32 - p).unwrap_or(0);
     base.to_bits() & mask == ip.to_bits() & mask
@@ -208,6 +211,9 @@ pub fn cidr_contains(cidr: (Ipv4Addr, u8), ip: Ipv4Addr) -> bool {
 #[must_use]
 pub fn cidr_hosts(cidr: (Ipv4Addr, u8)) -> Vec<Ipv4Addr> {
     let (ip, prefix) = cidr;
+    if prefix > 32 {
+        return Vec::new();
+    }
     let p = u32::from(prefix);
     let mask = u32::MAX.checked_shl(32 - p).unwrap_or(0);
     let network = u64::from(ip.to_bits() & mask);
@@ -297,7 +303,10 @@ pub fn auto_cidrs(allowlist: &[String]) -> Vec<(Ipv4Addr, u8)> {
     };
     let mut out: Vec<(Ipv4Addr, u8)> = Vec::new();
     for iface in ifaces {
-        let cidr = (iface.ip, iface.prefix);
+        let p = u32::from(iface.prefix.min(32));
+        let mask = u32::MAX.checked_shl(32 - p).unwrap_or(0);
+        let network = Ipv4Addr::from(iface.ip.to_bits() & mask);
+        let cidr = (network, iface.prefix.min(32));
         if !out.contains(&cidr) {
             out.push(cidr);
         }

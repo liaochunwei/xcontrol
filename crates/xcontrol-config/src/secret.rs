@@ -25,9 +25,30 @@ pub const DEFAULT_SECURITY_CODE_REF: &str = "keychain:xcontrol";
 /// file 后端存储文件在 `data_dir` 下的默认位置。
 pub const DEFAULT_SECRET_FILE_RELATIVE: &str = "secrets/security_code";
 
-/// 安全码包装类型：内容不可通过 `Debug`/`Display` 泄露。
-#[derive(Clone, PartialEq, Eq)]
+/// 安全码包装类型：内容不可通过 `Debug`/`Display` 泄露，销毁时自动擦除堆缓冲，
+/// 比较使用常量时间避免侧信道泄露。
+#[derive(Clone, Eq)]
 pub struct SecretCode(String);
+
+impl PartialEq for SecretCode {
+    fn eq(&self, other: &Self) -> bool {
+        let a = self.0.as_bytes();
+        let b = other.0.as_bytes();
+        let mut diff = a.len() ^ b.len();
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= usize::from(x ^ y);
+        }
+        std::hint::black_box(diff) == 0
+    }
+}
+
+impl Drop for SecretCode {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+    }
+}
 
 impl SecretCode {
     /// 包装明文安全码。
@@ -248,17 +269,18 @@ impl FileSecretStore {
         &self.path
     }
 
-    /// 确保父目录存在；unix 下收紧到 0700（目录可遍历即等于可读文件名）。
+    /// 确保父目录存在；仅对本函数新建的目录在 unix 下收紧到 0700（避免误改 `$HOME` 或 `/tmp` 等既有公共目录权限）。
     fn ensure_parent_dir(&self) -> Result<(), SecretStoreError> {
         let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) else {
             return Ok(());
         };
+        let existed = parent.exists();
         fs::create_dir_all(parent).map_err(|source| SecretStoreError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
         #[cfg(unix)]
-        {
+        if !existed {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|source| {
                 SecretStoreError::Io {
@@ -267,6 +289,8 @@ impl FileSecretStore {
                 }
             })?;
         }
+        #[cfg(not(unix))]
+        let _ = existed;
         Ok(())
     }
 
@@ -281,31 +305,69 @@ impl FileSecretStore {
 
 impl SecretStore for FileSecretStore {
     fn store(&self, secret: &SecretCode) -> Result<(), SecretStoreError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         self.ensure_parent_dir()?;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // 0600 必须在创建时生效（先建后收紧存在明文可读的竞态窗口）。
-            options.mode(0o600);
+        let file_name = self
+            .path
+            .file_name()
+            .map_or_else(|| "secret".to_owned(), |n| n.to_string_lossy().into_owned());
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .path
+            .with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+        let write_result = (|| -> Result<(), SecretStoreError> {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // 0600 在 create_new 瞬间生效，消除预存在文件权限竞态与符号链接跟随风险。
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp).map_err(|source| SecretStoreError::Io {
+                path: tmp.clone(),
+                source,
+            })?;
+            file.write_all(secret.expose().as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|source| SecretStoreError::Io {
+                    path: tmp.clone(),
+                    source,
+                })?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp);
+            return write_result;
         }
-        let mut file = options
-            .open(&self.path)
-            .map_err(|source| self.io_error(source))?;
-        file.write_all(secret.expose().as_bytes())
-            .map_err(|source| self.io_error(source))?;
-        #[cfg(unix)]
-        {
-            // mode 只影响新建文件；预存在文件在此统一收紧。
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))
-                .map_err(|source| self.io_error(source))?;
+        if let Err(source) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(self.io_error(source));
         }
         Ok(())
     }
 
     fn retrieve(&self) -> Result<SecretCode, SecretStoreError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            match fs::metadata(&self.path) {
+                Ok(meta) => {
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode & 0o077 != 0 {
+                        // 权限过宽时自动收紧到 0600，防止持续暴露明文安全码。
+                        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
+                    }
+                }
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(SecretStoreError::NotFound);
+                }
+                Err(source) => return Err(self.io_error(source)),
+            }
+        }
         let raw = match fs::read_to_string(&self.path) {
             Ok(raw) => raw,
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {

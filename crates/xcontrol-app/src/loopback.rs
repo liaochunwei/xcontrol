@@ -36,7 +36,7 @@ use xcontrol_proto::Message as _;
 use xcontrol_proto::input::{Axis, InputEvent, KeyState, MouseButton};
 use xcontrol_proto::xkey::{KEY_A, KEY_LEFT_META};
 
-use crate::state::{ConnState, CoreCommand, CoreHandle, StateBus};
+use crate::state::{ConnState, CoreCommand, StateBus};
 
 /// 演示脚本的推进节奏（每 tick 从队列推一条事件进捕获源，模拟真实输入节奏）。
 const DEMO_TICK_PERIOD: Duration = Duration::from_millis(250);
@@ -171,7 +171,7 @@ pub fn start(
         Err(error) => {
             // Builder::spawn 仅在线程资源枯竭时失败（进程级故障，无恢复路径）：
             // 退化为主线程内同步驱动，保证快照/日志语义一致（命令通道降级为空）。
-            tracing::error!(target: "app::loopback", %error, "回环线程创建失败，退化为同步驱动（命令通道降级为空）");
+            tracing::error!(target: "app::loopback", %error, "failed to spawn loopback thread; falling back to inline mode");
             let (_tx, rx) = mpsc::channel(1);
             LoopbackRun::Inline(drive(fallback_bus, rx, psk, fallback_identity, auto_quit))
         }
@@ -187,12 +187,12 @@ fn drive(
     auto_quit: Option<Duration>,
 ) -> LoopbackSummary {
     let started = Instant::now();
-    tracing::info!(target: "app::loopback", "回环演示启动：进程内 host↔client 全链路（Noise + Session/Dispatcher + mock 注入）");
+    tracing::info!(target: "app::loopback", "loopback demo started");
 
     let end = match run_chain(&bus, &mut rx_cmd, psk, &identity, auto_quit, started) {
         Ok(end) => end,
         Err(error) => {
-            tracing::error!(target: "app::loopback", %error, "回环链路异常收尾");
+            tracing::error!(target: "app::loopback", %error, "loopback demo exited with error");
             bus.report(|state| state.last_error = Some(error.clone()));
             bus.report(|state| state.conn = ConnState::Disconnected { reason: error });
             bus.flush();
@@ -208,7 +208,7 @@ fn drive(
         end,
         ran_for: started.elapsed(),
     };
-    tracing::info!(target: "app::loopback", end = ?summary.end, elapsed_ms = summary.ran_for.as_millis() as u64, "回环演示收尾");
+    tracing::info!(target: "app::loopback", end = ?summary.end, elapsed_ms = summary.ran_for.as_millis() as u64, "loopback demo finished");
     // 冒烟输出（CI 断言「输出含事件计数」）：在驱动线程内打印——
     // macOS 的 quit 走 NSApplication terminate（进程在 Application::run 内终结），
     // main 在 run 之后的代码不可依赖。
@@ -294,7 +294,7 @@ fn run_chain(
     if !host.is_running() || !client.is_running() {
         return Err("版本协商未在预期轮次内完成".to_owned());
     }
-    tracing::info!(target: "app::loopback", "协商完成：双方 Running");
+    tracing::debug!(target: "app::loopback", "loopback handshake completed");
     report_running(bus, &host);
     report_running(bus, &client);
 
@@ -339,49 +339,59 @@ fn run_chain(
         client.flush_out(bus);
 
         // 命令轮询（UI / 托盘，docs/06 §6；M2 命令低频，逐条处理）。
-        while let Some(command) = CoreHandle::try_recv(rx_cmd) {
-            match command {
-                CoreCommand::TransferFiles => {
-                    crate::file_channel::lock_hub().request_pull_all_pending();
-                }
-                CoreCommand::CancelFileTransfer => {
-                    crate::file_channel::lock_hub().request_cancel();
-                }
-                CoreCommand::Pause => {
-                    host.on_local(LocalCmd::Pause, bus)?;
-                    bus.report(|state| state.conn = ConnState::Running { paused: true });
-                    bus.flush();
-                }
-                CoreCommand::Resume => {
-                    host.on_local(LocalCmd::Resume, bus)?;
-                    bus.report(|state| state.conn = ConnState::Running { paused: false });
-                    bus.flush();
-                }
-                CoreCommand::Disconnect | CoreCommand::QuitApp => {
-                    host.on_local(LocalCmd::Quit, bus)?;
-                    client.on_local(LocalCmd::Quit, bus)?;
-                }
-                // 托盘动作的回环语义边界（FR-1.5 演示进程内双角色同进程）：
-                // 角色切换/从机切换/候选确认在回环拓扑无意义——留痕忽略（演示继续）。
-                CoreCommand::SwitchRole
-                | CoreCommand::SwitchToSlave { .. }
-                | CoreCommand::ConfirmHost { .. } => {
-                    tracing::info!(target: "app::loopback", ?command,
-                        "回环演示模式不支持该托盘动作（进程内双角色，无角色可切换）");
-                }
-                // 运行时配置更新（11-18-m4-ui，docs/06 §4.1）：回环演示无共享配置
-                // 单元（码/角色来自 CLI），唯一立即生效项 = 日志级别热改；其余字段
-                // 留痕（演示进程不落盘不转发）。
-                CoreCommand::RuntimeConfigUpdate(config) => {
-                    crate::logging::set_level(config.general.log_level);
-                    // 界面语言（FR-6.5）：与 log_level 同消费点立即生效。
-                    xcontrol_i18n::set_language(
-                        xcontrol_i18n::Lang::parse(&config.general.language)
-                            .unwrap_or(xcontrol_i18n::Lang::ZhCn),
-                    );
-                    tracing::info!(target: "app::loopback",
-                        level = config.general.log_level.as_str(),
-                        "回环演示收到配置更新：日志级别立即生效（其余字段演示模式不消费）");
+        loop {
+            match rx_cmd.try_recv() {
+                Ok(command) => match command {
+                    CoreCommand::TransferFiles => {
+                        crate::file_channel::lock_hub().request_pull_all_pending();
+                    }
+                    CoreCommand::CancelFileTransfer => {
+                        crate::file_channel::lock_hub().request_cancel();
+                    }
+                    CoreCommand::Pause => {
+                        host.on_local(LocalCmd::Pause, bus)?;
+                        bus.report(|state| state.conn = ConnState::Running { paused: true });
+                        bus.flush();
+                    }
+                    CoreCommand::Resume => {
+                        host.on_local(LocalCmd::Resume, bus)?;
+                        bus.report(|state| state.conn = ConnState::Running { paused: false });
+                        bus.flush();
+                    }
+                    CoreCommand::Disconnect | CoreCommand::QuitApp => {
+                        host.on_local(LocalCmd::Quit, bus)?;
+                        client.on_local(LocalCmd::Quit, bus)?;
+                    }
+                    // 托盘动作的回环语义边界（FR-1.5 演示进程内双角色同进程）：
+                    // 角色切换/从机切换/候选确认/换码在回环拓扑无意义——留痕忽略（演示继续）。
+                    CoreCommand::SwitchRole
+                    | CoreCommand::SwitchToSlave { .. }
+                    | CoreCommand::ConfirmHost { .. }
+                    | CoreCommand::SecurityCodeRotated => {
+                        tracing::debug!(target: "app::loopback", ?command,
+                            "ignoring unsupported tray command in loopback mode");
+                    }
+                    // 运行时配置更新（11-18-m4-ui，docs/06 §4.1）：回环演示无共享配置
+                    // 单元（码/角色来自 CLI），唯一立即生效项 = 日志级别热改；其余字段
+                    // 留痕（演示进程不落盘不转发）。
+                    CoreCommand::RuntimeConfigUpdate(config) => {
+                        crate::logging::set_level(config.general.log_level);
+                        // 界面语言（FR-6.5）：与 log_level 同消费点立即生效。
+                        xcontrol_i18n::set_language(
+                            xcontrol_i18n::Lang::parse(&config.general.language)
+                                .unwrap_or(xcontrol_i18n::Lang::ZhCn),
+                        );
+                        tracing::debug!(target: "app::loopback",
+                            level = config.general.log_level.as_str(),
+                            "loopback applied runtime config update");
+                    }
+                },
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    // 命令发送端已关闭（UI 已退出）：驱动线程主动优雅收尾，不再无限空转。
+                    let _ = host.on_local(LocalCmd::Quit, bus);
+                    let _ = client.on_local(LocalCmd::Quit, bus);
+                    break;
                 }
             }
         }
@@ -597,7 +607,7 @@ impl PeerEnd {
         let PeerEnd { sink, out, .. } = self;
         apply_actions(actions, sink, &mut |seq, msg| {
             if let Err(error) = msg.encode_frame_into(seq, out) {
-                tracing::warn!(target: "app::loopback", %error, "出站帧编码失败（丢弃）");
+                tracing::warn!(target: "app::loopback", %error, "failed to encode outbound frame");
             }
         })
     }
@@ -607,9 +617,9 @@ impl PeerEnd {
         for notice in &self.last_notices {
             match notice {
                 Notice::HandshakeComplete { session_id, minor } => {
-                    tracing::info!(target: "session::loopback",
+                    tracing::debug!(target: "session::loopback",
                         session_id = crate::state::hex(session_id), minor,
-                        "版本协商完成");
+                        "loopback protocol negotiated");
                     let peer_name = self.session.peer_name().map(str::to_owned);
                     let id_hex = crate::state::hex(session_id);
                     bus.report(|state| {
@@ -620,27 +630,27 @@ impl PeerEnd {
                     });
                 }
                 Notice::Disconnected(reason) => {
-                    tracing::warn!(target: "session::loopback", "会话断开：{}", describe_disconnect(reason));
+                    tracing::warn!(target: "session::loopback", "loopback session disconnected: {}", describe_disconnect(reason));
                 }
                 Notice::EnteredControl { target } => {
-                    tracing::info!(target: "session::loopback", target, "进入受控态");
+                    tracing::debug!(target: "session::loopback", target, "loopback entered remote control");
                 }
                 Notice::LeftControl => {
-                    tracing::info!(target: "session::loopback", "退出受控态");
+                    tracing::debug!(target: "session::loopback", "loopback left remote control");
                 }
                 Notice::EdgeReturnedToHost { target, overflow } => {
-                    tracing::info!(target: "session::loopback", target, ?overflow,
-                        "受控屏外侧滑出：边缘回切主控（docs/03 §5；overflow = 回报段回切行程）");
+                    tracing::debug!(target: "session::loopback", target, ?overflow,
+                        "loopback edge return to host");
                 }
                 Notice::SwitchRequested { target } => {
-                    tracing::info!(target: "session::loopback", target, "对端请求切换");
+                    tracing::debug!(target: "session::loopback", target, "loopback peer switch requested");
                 }
                 Notice::SwitchResult { target, ok } => {
-                    tracing::info!(target: "session::loopback", target, ok, "切换结果");
+                    tracing::debug!(target: "session::loopback", target, ok, "loopback switch acknowledged");
                 }
                 Notice::LayoutReceived { screens } => {
-                    tracing::info!(target: "session::loopback", screens,
-                        "收到主控布局（映射表由 layout_rt 安装；回环仅记录）");
+                    tracing::debug!(target: "session::loopback", screens,
+                        "loopback received host layout");
                 }
             }
         }

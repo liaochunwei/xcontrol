@@ -318,7 +318,7 @@ impl SecureTransport {
         MAX_NOISE_PLAINTEXT
     }
 
-    /// 加密一帧（应用帧整体作为明文，docs/02 §4.1 在密文内），密文追加到 `out`。
+    /// 加密一帧（应用帧整体作为明文，docs/02 §4.1 在密文内），密文直接追加到 `out`（零临时分配）。
     ///
     /// # Errors
     /// [`NetError::EncryptFailed`]：明文超限或 snow 状态错误（不携带细节）。
@@ -326,28 +326,38 @@ impl SecureTransport {
         if plaintext.len() > MAX_NOISE_PLAINTEXT {
             return Err(NetError::EncryptFailed);
         }
-        let mut buf = vec![0u8; plaintext.len() + 16];
-        let n = self
-            .state
-            .write_message(plaintext, &mut buf)
-            .map_err(|_| NetError::EncryptFailed)?;
-        out.extend_from_slice(&buf[..n]);
-        Ok(())
+        let start = out.len();
+        out.resize(start + plaintext.len() + 16, 0);
+        match self.state.write_message(plaintext, &mut out[start..]) {
+            Ok(n) => {
+                out.truncate(start + n);
+                Ok(())
+            }
+            Err(_) => {
+                out.truncate(start);
+                Err(NetError::EncryptFailed)
+            }
+        }
     }
 
-    /// 解密一个完整 Noise 报文，明文追加到 `out`。
+    /// 解密一个完整 Noise 报文，明文直接追加到 `out`（零临时分配）。
     ///
     /// # Errors
     /// [`NetError::DecryptFailed`]：AEAD 认证失败（篡改/密钥失配/报文错位）或
     /// snow 状态错误 → 调用方一律断开（docs/02 §7）。
     pub fn decrypt_into(&mut self, ciphertext: &[u8], out: &mut Vec<u8>) -> Result<(), NetError> {
-        let mut buf = vec![0u8; ciphertext.len()];
-        let n = self
-            .state
-            .read_message(ciphertext, &mut buf)
-            .map_err(|_| NetError::DecryptFailed)?;
-        out.extend_from_slice(&buf[..n]);
-        Ok(())
+        let start = out.len();
+        out.resize(start + ciphertext.len(), 0);
+        match self.state.read_message(ciphertext, &mut out[start..]) {
+            Ok(n) => {
+                out.truncate(start + n);
+                Ok(())
+            }
+            Err(_) => {
+                out.truncate(start);
+                Err(NetError::DecryptFailed)
+            }
+        }
     }
 }
 

@@ -71,9 +71,10 @@ pub use migrate::{CURRENT_CONFIG_VERSION, migrate};
 pub use model::{
     ClipboardConfig, ClipboardFormat, ClipboardScope, Config, DEFAULT_CLIPBOARD_MAX_BYTES,
     DEFAULT_HOTKEY_BACK_TO_HOST, DEFAULT_HOTKEY_NEXT, DEFAULT_HOTKEY_PAUSE, DEFAULT_HOTKEY_PREV,
-    DEFAULT_LANGUAGE, DEFAULT_PORT, Direction, DiscoveryMethod, GeneralConfig, HotkeysConfig,
-    KEYMAP_MAX_RULES, KEYMAP_PRESETS, KeymapConfig, KeymapRule, LANGUAGE_VARIANTS, LayoutConfig,
-    LayoutScreen, LogLevel, MAX_CLIPBOARD_BYTES_LIMIT, NetConfig, Role, RuleAction, RuleTrigger,
+    DEFAULT_HOTKEY_RECEIVE_FILES, DEFAULT_LANGUAGE, DEFAULT_PORT, Direction, DiscoveryMethod,
+    FileTransferConfig, GeneralConfig, HotkeysConfig, KEYMAP_MAX_RULES, KEYMAP_PRESETS,
+    KeymapConfig, KeymapRule, LANGUAGE_VARIANTS, LayoutConfig, LayoutScreen, LogLevel,
+    MAX_CLIPBOARD_BYTES_LIMIT, NetConfig, Role, RuleAction, RuleTrigger,
 };
 #[cfg(feature = "std-paths")]
 pub use paths::{LOG_FILE_PREFIX, LOGS_DIR_NAME, default_config_path, default_data_dir, logs_dir};

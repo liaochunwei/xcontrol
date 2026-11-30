@@ -12,6 +12,7 @@
 //! - `tokio::sync::watch`/`mpsc` 原语不依赖 tokio 运行时（纯原子 + waker），
 //!   gpui 主线程与回环 std 线程均可安全使用——两种执行域经此模块桥接。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -98,6 +99,9 @@ pub enum CoreCommand {
         /// 被确认主控的 instance id（32 位小写 hex）。
         instance_id: String,
     },
+    /// 安全码原地轮换通知（docs/07 §3.3）：即使 `security_code_ref` 字面值未变
+    /// （如原路径覆盖写新码），也强制断开当前会话并作废 PSK 缓存、重新派生。
+    SecurityCodeRotated,
 }
 
 /// 连接状态（[`AppState::conn`]；与 core `SessionState` 对齐，UI 不直接依赖 core 类型）。
@@ -210,6 +214,7 @@ pub struct StateBus {
     snapshot: Mutex<AppState>,
     tx: watch::Sender<AppState>,
     last_push: Mutex<Instant>,
+    version: AtomicU64,
 }
 
 impl StateBus {
@@ -222,6 +227,7 @@ impl StateBus {
             snapshot: Mutex::new(initial),
             tx,
             last_push: Mutex::new(Instant::now() - SNAPSHOT_PERIOD),
+            version: AtomicU64::new(0),
         })
     }
 
@@ -229,6 +235,12 @@ impl StateBus {
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<AppState> {
         self.tx.subscribe()
+    }
+
+    /// 单调版本号（每次 [`StateBus::report`] 递增；UI/托盘用于跳过无变更时的克隆与重绘）。
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
     }
 
     /// 当前快照（最新值；不等待推送节流）。
@@ -242,14 +254,18 @@ impl StateBus {
         {
             let mut snapshot = lock_snapshot(&self.snapshot);
             mutate(&mut snapshot);
+            self.version.fetch_add(1, Ordering::Release);
         }
         self.push_if_due();
     }
 
-    /// 立即推送当前快照（状态跃迁用）。
+    /// 立即推送当前快照（状态跃迁用）。持 `snapshot` 锁完成 `tx.send` 序列化，
+    /// 避免并发 `flush` 将旧快照覆盖到新快照之后。
     pub fn flush(&self) {
-        let snapshot = self.current();
-        let _ = self.tx.send(snapshot);
+        {
+            let snapshot = lock_snapshot(&self.snapshot);
+            let _ = self.tx.send(snapshot.clone());
+        }
         *lock_instant(&self.last_push) = Instant::now();
     }
 
@@ -281,12 +297,17 @@ impl CoreHandle {
     /// 尽力投递一条命令（非阻塞；通道满/关闭 = 核心繁忙或已退出，丢弃并记日志——
     /// UI 主线程不得阻塞，M2 命令均为低频可重试语义）。
     pub fn send(&self, command: CoreCommand) {
-        if let Err(error) = self.tx.try_send(command.clone()) {
-            tracing::warn!(target: "app::state", ?command, %error, "核心命令投递失败（丢弃）");
+        if let Err(error) = self.tx.try_send(command) {
+            let (reason, dropped) = match error {
+                mpsc::error::TrySendError::Full(cmd) => ("channel full", cmd),
+                mpsc::error::TrySendError::Closed(cmd) => ("channel closed", cmd),
+            };
+            tracing::warn!(target: "app::state", command = ?dropped, reason, "failed to enqueue core command");
         }
     }
 
-    /// 非阻塞取走一条命令（核心循环用；无命令返回 `None`）。
+    /// 非阻塞取走一条命令（测试用；无命令返回 `None`）。
+    #[cfg(test)]
     pub(crate) fn try_recv(rx: &mut mpsc::Receiver<CoreCommand>) -> Option<CoreCommand> {
         rx.try_recv().ok()
     }

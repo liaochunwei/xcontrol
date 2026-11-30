@@ -80,8 +80,46 @@ pub(crate) const CLIP_TICK_INTERVAL: std::time::Duration = std::time::Duration::
 static SHARED_ECHO: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<EchoFilter>>> =
     std::sync::OnceLock::new();
 
-/// 取进程级共享 EchoFilter 句柄（首次调用惰性构造；其后克隆同一 Arc）。
-#[must_use]
+/// 进程级允许同步的剪贴板格式掩码（bit0=Text, bit1=Image, bit2=Html；
+/// 跟随 `[clipboard].formats` 配置热更新；默认 Text|Image）。
+const FMT_BIT_TEXT: u8 = 1 << 0;
+const FMT_BIT_IMAGE: u8 = 1 << 1;
+const FMT_BIT_HTML: u8 = 1 << 2;
+
+static ALLOWED_FORMATS: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(FMT_BIT_TEXT | FMT_BIT_IMAGE);
+
+/// 更新进程级允许同步的剪贴板格式集合（由配置装配与热更新调用）。
+pub fn set_allowed_formats(formats: &[xcontrol_config::ClipboardFormat]) {
+    let mut mask = 0u8;
+    for fmt in formats {
+        match fmt {
+            xcontrol_config::ClipboardFormat::Text => mask |= FMT_BIT_TEXT,
+            xcontrol_config::ClipboardFormat::Image => mask |= FMT_BIT_IMAGE,
+            xcontrol_config::ClipboardFormat::Html => mask |= FMT_BIT_HTML,
+        }
+    }
+    ALLOWED_FORMATS.store(mask, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+fn format_allowed(bit: u8) -> bool {
+    ALLOWED_FORMATS.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
+}
+
+#[cfg(any(
+    feature = "macos",
+    feature = "windows",
+    feature = "x11",
+    feature = "wayland"
+))]
+struct SharedClipboardHolder {
+    clip: std::sync::Arc<std::sync::Mutex<xcontrol_clipboard::PlatformClipboard>>,
+    /// Wayland 下必须保活 WaylandWatcher，否则 Drop 立即停机导致 change_count 不再递增。
+    #[cfg(feature = "wayland")]
+    _watcher: Option<xcontrol_clipboard::platform::wayland::WaylandWatcher>,
+}
+
 /// 进程级共享平台剪贴板槽（根因 #5 深层修复，2026-11-27 双机实测）：同一进程
 /// 第二次 `open_platform_clipboard()` 的 wayland 连接在 KWin 上互锁（detector
 /// 卡死 → file 泵永不启动 → 心跳死）。clip 泵与文件检测器共用同一实例
@@ -94,27 +132,35 @@ static SHARED_ECHO: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<EchoFilt
 ))]
 pub(crate) fn shared_clipboard()
 -> Option<std::sync::Arc<std::sync::Mutex<xcontrol_clipboard::PlatformClipboard>>> {
-    static SHARED: std::sync::OnceLock<
-        Option<std::sync::Arc<std::sync::Mutex<xcontrol_clipboard::PlatformClipboard>>>,
-    > = std::sync::OnceLock::new();
+    static SHARED: std::sync::OnceLock<Option<SharedClipboardHolder>> = std::sync::OnceLock::new();
     SHARED
         .get_or_init(|| match open_platform_clipboard() {
             Ok(clip) => {
                 #[cfg(feature = "wayland")]
-                if let Err(error) = clip.watch() {
-                    tracing::warn!(target: TARGET, %error, "共享剪贴板 Watcher 启动失败");
-                }
-                let _ = &clip; // wayland watch 是 &self（counter Arc 已克隆给 watcher 线程）
-                Some(std::sync::Arc::new(std::sync::Mutex::new(clip)))
+                let watcher = match clip.watch() {
+                    Ok(w) => Some(w),
+                    Err(error) => {
+                        tracing::warn!(target: TARGET, %error, "failed to start shared clipboard watcher");
+                        None
+                    }
+                };
+                Some(SharedClipboardHolder {
+                    clip: std::sync::Arc::new(std::sync::Mutex::new(clip)),
+                    #[cfg(feature = "wayland")]
+                    _watcher: watcher,
+                })
             }
             Err(error) => {
-                tracing::warn!(target: TARGET, %error, "共享剪贴板实例创建失败");
+                tracing::warn!(target: TARGET, %error, "failed to create shared clipboard backend");
                 None
             }
         })
-        .clone()
+        .as_ref()
+        .map(|holder| std::sync::Arc::clone(&holder.clip))
 }
 
+/// 取进程级共享 EchoFilter 句柄（首次调用惰性构造；其后克隆同一 Arc）。
+#[must_use]
 pub(crate) fn shared_echo() -> std::sync::Arc<std::sync::Mutex<EchoFilter>> {
     SHARED_ECHO
         .get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(EchoFilter::default())))
@@ -157,7 +203,7 @@ pub(crate) fn split_clip_frames(stream: &[u8]) -> (Vec<u8>, Vec<ClipMsg>) {
                         Ok(None) => {}
                         Err(error) => {
                             tracing::warn!(target: TARGET, %error,
-                                "剪贴板帧解码失败（丢弃该帧，不断连——同连接裁定）");
+                                "failed to decode clipboard frame; dropping");
                         }
                     }
                 } else {
@@ -353,11 +399,12 @@ impl ClipDriver {
             return false;
         }
         if self.tx.in_flight() == 0
+            && self.pending.as_ref().is_some_and(|p| p.end_sent)
             && let Some(pending) = self.pending.take()
         {
-            tracing::info!(target: TARGET,
+            tracing::debug!(target: TARGET,
                 clip_id = pending.clip_id, total_len = pending.announce.total_len,
-                "剪贴板出站传输完成（全部块已确认，docs/02 §6.3）");
+                "outbound clipboard transfer completed");
         }
         true
     }
@@ -365,7 +412,7 @@ impl ClipDriver {
     /// 会话收尾：丢弃未完成传输（新连接用新实例；观测日志留痕）。
     pub(crate) fn reset(&mut self) {
         if self.pending.is_some() {
-            tracing::debug!(target: TARGET, "会话收尾：丢弃未完成剪贴板出站传输");
+            tracing::debug!(target: TARGET, "dropping in-flight outbound clipboard transfer on shutdown");
         }
         self.tx = ClipTx::new();
         self.pending = None;
@@ -488,8 +535,8 @@ impl ClipboardRuntime {
         shared_echo: std::sync::Arc<std::sync::Mutex<EchoFilter>>,
     ) -> Self {
         if max_bytes == 0 {
-            tracing::info!(target: TARGET,
-                "剪贴板同步已禁用（config clipboard.max_bytes = 0，FR-4.5）");
+            tracing::debug!(target: TARGET,
+                "clipboard sync disabled (max_bytes=0)");
             return Self::disabled(session_id, shared_echo);
         }
         let capped = u32::try_from(max_bytes.min(u64::from(ClipAnnounce::DEFAULT_MAX_TOTAL_LEN)))
@@ -497,7 +544,7 @@ impl ClipboardRuntime {
         let (backend, watcher) = build_platform_clipboard();
         if backend.is_none() {
             tracing::warn!(target: TARGET,
-                "平台剪贴板后端不可用：本端剪贴板不参与同步（输入转发不受影响）");
+                "platform clipboard backend unavailable; clipboard sync disabled");
         }
         let mut rx = ClipRx::new(
             ClipRxConfig {
@@ -512,7 +559,7 @@ impl ClipboardRuntime {
         // 失败面——防御性日志）。
         for action in rx.on_bind(xcontrol_proto::clip::ChannelBind { session_id }) {
             if let ClipRxAction::Violation { reason } = action {
-                tracing::warn!(target: TARGET, %reason, "接收端预绑定被拒");
+                tracing::warn!(target: TARGET, %reason, "clipboard receiver pre-bind rejected");
             }
         }
         // 11-21 用户语义定稿：**连接成功时不发送既有剪贴板内容**——只有会话
@@ -522,23 +569,22 @@ impl ClipboardRuntime {
         // 尽力而为：读取失败基线留空（最坏多一次初始同步，不阻塞建连）。
         let mut driver = ClipDriver::new();
         let mut backend_mut = backend;
-        if backend_mut.is_some() {
-            match read_platform_text(&mut backend_mut, u64::from(capped)) {
-                Ok(FormatRead::Payload(ClipFormatPayload::Text(t))) => {
+        if backend_mut.is_some()
+            && let Ok(FormatRead::Payload(payload)) =
+                read_preferred_payload(&mut backend_mut, u64::from(capped))
+        {
+            match payload {
+                ClipFormatPayload::ImagePng(png) => {
+                    driver.seed_last_sent(&png);
+                    tracing::debug!(target: TARGET,
+                        "registered initial clipboard image baseline");
+                }
+                ClipFormatPayload::Text(t) => {
                     driver.seed_last_sent(&t.into_bytes());
-                    tracing::info!(target: TARGET,
-                        "连接基线：既有文本剪贴板已登记（不外发，新复制才同步）");
+                    tracing::debug!(target: TARGET,
+                        "registered initial clipboard text baseline");
                 }
-                _ => {
-                    // 文本不存在 → 试图片（mac 截图常驻剪贴板的形态）。
-                    if let Ok(FormatRead::Payload(ClipFormatPayload::ImagePng(png))) =
-                        read_platform_image(&mut backend_mut, u64::from(capped))
-                    {
-                        driver.seed_last_sent(&png);
-                        tracing::info!(target: TARGET,
-                            "连接基线：既有图片剪贴板已登记（不外发，新复制才同步）");
-                    }
-                }
+                ClipFormatPayload::Html(_) => {}
             }
         }
         Self {
@@ -605,82 +651,34 @@ impl ClipboardRuntime {
         if !changed || self.backend.is_none() {
             return;
         }
-        // 读取（11-20 扩展：文本优先 → 图片次之——mac 截图剪贴板无 text，
-        // arboard get_text 对纯图片返回 NoContent；FR-4.1/4.2/4.5）。超限/空/
-        // 失败都是信号或常态，不外发不报错。
         // 【2026-11-27 双机实测修复】文件引用板优先探测：Finder 复制文件时板上
         // 带 public.file-url + icns/tiff/PNGf **文件预览图**——图片优先路径会把
         // 预览图误判为图片剪贴板内容同步出去（166KB PNG，与文件域通告并发出站）。
-        // 板上有 file-url = 文件复制，本板归文件域接管，clip 泵静默跳过。
-        // 【2026-11-27 双机实测修复】文件引用板优先探测：Finder 复制文件时板上
-        // 带 public.file-url + icns/tiff/PNGf **文件预览图**——图片优先路径会把
-        // 预览图误判为图片剪贴板内容同步出去（166KB PNG，与文件域通告并发出站）。
-        // 板上有 file-url = 文件复制，本板归文件域接管，clip 泵静默跳过。
+        // 板上有**非空** file-url = 文件复制，本板归文件域接管，clip 泵静默跳过。
         #[cfg(any(feature = "macos", feature = "wayland"))]
-        if let Some(inner_clip) = self.backend.as_mut().and_then(|b| b.0.inner.as_mut())
+        if let Some(inner_clip) = self.backend.as_ref().and_then(|b| b.0.inner.as_ref())
             && inner_clip
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .read_file_urls(512)
-                .is_ok_and(|r| r.is_some())
+                .is_ok_and(|r| r.is_some_and(|paths| !paths.is_empty()))
         {
-            tracing::debug!(target: TARGET, "板上有文件引用（文件域接管）：clip 泵跳过");
+            tracing::debug!(target: TARGET, "clipboard holds file references; skipping clip pump");
             return;
         }
-        // 11-20 实测顺序修正：**图片优先**。macOS 剪贴板对纯图片（截图）会给
-        // `get_text` 返回二进制乱码"文本"（TIFF 数据强转）——文本优先把它当
-        // 文本发出（非 UTF-8/超 Noise 65519B 加密上限）。图片读取对纯文本剪贴
-        // 板返回 NoContent，无误判面。
-        let payload = match read_platform_image(&mut self.backend, u64::from(self.max_total_len)) {
-            // PNG magic 校验（11-20 实测修复）：mac read_image_png 对**文本**
-            // 剪贴板也返回"图片"（arboard fallback 把文本包装成位图）——不加
-            // magic 校验会把文本误判为图片、真文本路径走不到。
-            Ok(FormatRead::Payload(ClipFormatPayload::ImagePng(png)))
-                if png.starts_with(&[0x89, b'P', b'N', b'G']) =>
-            {
-                Some(ClipFormatPayload::ImagePng(png))
-            }
-            Ok(FormatRead::Payload(ClipFormatPayload::ImagePng(fake))) => {
-                tracing::debug!(target: TARGET, len = fake.len(),
-                    "图片读取返回非 PNG 数据（arboard fallback）→ 走文本路径");
-                None
-            }
-            Ok(FormatRead::Payload(_)) => None, // 图片路径返回文本/HTML（防御，走文本路径）
+        let payload = match read_preferred_payload(&mut self.backend, u64::from(self.max_total_len))
+        {
+            Ok(FormatRead::Payload(payload)) => payload,
+            Ok(FormatRead::NoContent) => return,
             Ok(FormatRead::Oversize { actual_len }) => {
-                tracing::info!(target: TARGET, actual_len,
-                        "剪贴板内容超上限（FR-4.5 超限不传输，本轮跳过）");
+                tracing::warn!(target: TARGET, actual_len,
+                    "clipboard payload exceeds max_bytes; skipping");
                 return;
             }
-            Ok(FormatRead::NoContent) | Err(_) => {
-                // 无图片 → 试文本（FR-4.1 主路径）。
-                match read_platform_text(&mut self.backend, u64::from(self.max_total_len)) {
-                    Ok(FormatRead::Payload(ClipFormatPayload::Text(t))) => {
-                        Some(ClipFormatPayload::Text(t))
-                    }
-                    Ok(FormatRead::Payload(ClipFormatPayload::Html(_))) => {
-                        tracing::debug!(target: TARGET, "HTML 载荷本轮跳过");
-                        None
-                    }
-                    Ok(FormatRead::Payload(ClipFormatPayload::ImagePng(_))) => {
-                        tracing::debug!(target: TARGET, "文本路径返回图片（防御，跳过）");
-                        None
-                    }
-                    Ok(FormatRead::NoContent) => None, // 真空
-                    Ok(FormatRead::Oversize { actual_len }) => {
-                        tracing::info!(target: TARGET, actual_len,
-                                "剪贴板内容超上限（FR-4.5 超限不传输，本轮跳过）");
-                        return;
-                    }
-                    Err(error) => {
-                        tracing::warn!(target: TARGET, %error, "剪贴板文本读取失败（跳过本轮）");
-                        return;
-                    }
-                }
+            Err(error) => {
+                tracing::warn!(target: TARGET, %error, "failed to read local clipboard");
+                return;
             }
-        };
-        let Some(payload) = payload else {
-            // 空剪贴板：常态（FR-4.1），无外发。
-            return;
         };
         // 回声判定（防线 3 静默窗 + 防线 1 内容指纹；docs/04 §5）。
         let content = match &payload {
@@ -701,7 +699,7 @@ impl ClipboardRuntime {
             .classify_content(now, Some(&content))
             == xcontrol_clipboard::EchoVerdict::Echo
         {
-            tracing::debug!(target: TARGET, "剪贴板变化判定为自身回声（不外发）");
+            tracing::debug!(target: TARGET, "ignoring self-echo clipboard change");
             return;
         }
         let bytes: Vec<u8> = match payload {
@@ -717,19 +715,19 @@ impl ClipboardRuntime {
                 } else {
                     "文本"
                 };
-                tracing::info!(target: TARGET, len,
-                    "本机剪贴板变化 → 出站传输开始（{kind_label}）");
+                tracing::debug!(target: TARGET, len,
+                    "local clipboard changed ({kind_label}); starting transfer");
                 self.driver.pump(out);
             }
             Err(SubmitErr::Busy) => {
-                tracing::debug!(target: TARGET, "上一剪贴板传输未收完，本变化暂缓");
+                tracing::debug!(target: TARGET, "deferring clipboard change while previous transfer is active");
                 self.resubmit = Some(bytes);
             }
             Err(SubmitErr::Duplicate) => {
-                tracing::debug!(target: TARGET, "剪贴板内容与上次外发一致（跳过）");
+                tracing::debug!(target: TARGET, "clipboard content unchanged since last send");
             }
             Err(SubmitErr::Oversize) => {
-                tracing::info!(target: TARGET, len, "剪贴板内容超上限（FR-4.5 超限不传输）");
+                tracing::warn!(target: TARGET, len, "clipboard payload exceeds max_bytes; skipping");
             }
         }
     }
@@ -743,11 +741,11 @@ impl ClipboardRuntime {
             let len = bytes.len();
             match self.driver.submit(&bytes, self.max_total_len) {
                 Ok(()) => {
-                    tracing::info!(target: TARGET, len, "暂缓剪贴板内容已补发");
+                    tracing::debug!(target: TARGET, len, "flushed deferred clipboard payload");
                     self.driver.pump(out);
                 }
                 Err(SubmitErr::Oversize) => {
-                    tracing::info!(target: TARGET, len, "暂缓内容超上限（丢弃）");
+                    tracing::warn!(target: TARGET, len, "deferred clipboard payload exceeds max_bytes; dropping");
                 }
                 // Duplicate/Busy：静默丢弃本拍（下次变化重新走全流程）。
                 Err(_) => {}
@@ -778,7 +776,7 @@ impl ClipboardRuntime {
             // 预绑定后对端再发 Bind = 绑定唯一被破坏（违规断开通道）。
             ClipMsg::Bind(_) => {
                 tracing::warn!(target: TARGET,
-                    "剪贴板通道收到重复 ChannelBind（绑定唯一违规，docs/02 §4.4）");
+                    "duplicate ChannelBind on clipboard channel");
                 true
             }
             // 对端归还我方出站信用（Ack 无 clip_id——单活动 clip 语义）。
@@ -833,11 +831,11 @@ impl ClipboardRuntime {
                     self.deliver(clip_id, content);
                 }
                 ClipRxAction::Drop { reason } => {
-                    tracing::warn!(target: TARGET, %reason, "剪贴板传输软失败丢弃（不断连）");
+                    tracing::warn!(target: TARGET, %reason, "clipboard transfer soft-failed; discarding");
                 }
                 ClipRxAction::Violation { reason } => {
                     tracing::warn!(target: TARGET, %reason,
-                        "剪贴板协议违规（独立连接语义：断开剪贴板通道，docs/02 §6.6）");
+                        "clipboard protocol violation; closing channel");
                     violated = true;
                 }
             }
@@ -856,11 +854,11 @@ impl ClipboardRuntime {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .note_written(mark);
-                    tracing::info!(target: TARGET, clip_id, len = content.len(),
-                        "对端剪贴板已交付到本机（图片 PNG）");
+                    tracing::debug!(target: TARGET, clip_id, len = content.len(),
+                        "delivered remote clipboard image");
                 }
                 Err(error) => {
-                    tracing::warn!(target: TARGET, clip_id, %error, "剪贴板图片写入失败（丢弃交付）");
+                    tracing::warn!(target: TARGET, clip_id, %error, "failed to write remote clipboard image");
                 }
             }
             return;
@@ -868,7 +866,7 @@ impl ClipboardRuntime {
         let text = match String::from_utf8(content) {
             Ok(text) => text,
             Err(error) => {
-                tracing::warn!(target: TARGET, clip_id, %error, "交付内容非 UTF-8（丢弃）");
+                tracing::warn!(target: TARGET, clip_id, %error, "remote clipboard text is not valid UTF-8; dropping");
                 return;
             }
         };
@@ -878,11 +876,11 @@ impl ClipboardRuntime {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .note_written(mark);
-                tracing::info!(target: TARGET, clip_id, len = text.len(),
-                    "对端剪贴板已交付到本机（文本）");
+                tracing::debug!(target: TARGET, clip_id, len = text.len(),
+                    "delivered remote clipboard text");
             }
             Err(error) => {
-                tracing::warn!(target: TARGET, clip_id, %error, "剪贴板写入失败（丢弃交付）");
+                tracing::warn!(target: TARGET, clip_id, %error, "failed to write remote clipboard text");
             }
         }
     }
@@ -933,7 +931,7 @@ fn build_platform_clipboard() -> (Option<PlatformBackend>, Box<dyn ClipWatcherDr
                 (boxed, watcher)
             }
             None => {
-                tracing::debug!(target: TARGET, "共享剪贴板实例不可用");
+                tracing::debug!(target: TARGET, "shared clipboard backend unavailable");
                 (None, Box::new(NullWatcher))
             }
         }
@@ -949,10 +947,46 @@ fn build_platform_clipboard() -> (Option<PlatformBackend>, Box<dyn ClipWatcherDr
     }
 }
 
-#[cfg(feature = "macos")]
-#[cfg(any(feature = "windows", feature = "x11", feature = "wayland"))]
-fn open_platform_backend() -> Result<xcontrol_clipboard::PlatformClipboard, ClipboardError> {
-    xcontrol_clipboard::open_platform_clipboard()
+/// 统一读取策略（连接基线登记与变化轮询共用，防顺序失配）：
+/// 图片优先（macOS 截图剪贴板 `get_text` 可能返回乱码）→ 非 PNG fallback /
+/// 无图片时回退文本；按 `[clipboard].formats` 配置过滤。
+fn read_preferred_payload(
+    backend: &mut Option<PlatformBackend>,
+    max_bytes: u64,
+) -> Result<FormatRead, ClipboardError> {
+    if format_allowed(FMT_BIT_IMAGE) {
+        match read_platform_image(backend, max_bytes) {
+            Ok(FormatRead::Payload(ClipFormatPayload::ImagePng(png)))
+                if png.starts_with(&[0x89, b'P', b'N', b'G']) =>
+            {
+                return Ok(FormatRead::Payload(ClipFormatPayload::ImagePng(png)));
+            }
+            Ok(FormatRead::Payload(ClipFormatPayload::ImagePng(fake))) => {
+                tracing::debug!(target: TARGET, len = fake.len(),
+                    "clipboard image read returned non-PNG; falling back to text");
+            }
+            Ok(FormatRead::Payload(_)) => {}
+            Ok(FormatRead::Oversize { actual_len }) => {
+                return Ok(FormatRead::Oversize { actual_len });
+            }
+            Ok(FormatRead::NoContent) | Err(_) => {}
+        }
+    }
+    if format_allowed(FMT_BIT_TEXT) {
+        match read_platform_text(backend, max_bytes) {
+            Ok(FormatRead::Payload(ClipFormatPayload::Text(text))) => {
+                return Ok(FormatRead::Payload(ClipFormatPayload::Text(text)));
+            }
+            Ok(FormatRead::Payload(_)) | Ok(FormatRead::NoContent) => {
+                return Ok(FormatRead::NoContent);
+            }
+            Ok(FormatRead::Oversize { actual_len }) => {
+                return Ok(FormatRead::Oversize { actual_len });
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(FormatRead::NoContent)
 }
 
 /// 平台 watcher 启动（与打开成功的后端同拍启动；失败 = NullWatcher 降级）。
@@ -964,7 +998,7 @@ fn start_platform_watcher_from_shared(
     match xcontrol_clipboard::ClipboardWatcher::start(xcontrol_clipboard::DEFAULT_POLL_INTERVAL) {
         Ok(watcher) => Box::new(PollWatcherAdapter(watcher)),
         Err(error) => {
-            tracing::debug!(target: TARGET, %error, "mac watcher 启动失败（降级 NullWatcher）");
+            tracing::debug!(target: TARGET, %error, "macOS clipboard watcher failed; falling back to polling");
             Box::new(NullWatcher)
         }
     }
@@ -977,7 +1011,7 @@ fn start_platform_watcher_from_shared(
     match xcontrol_clipboard::ClipboardWatcher::start() {
         Ok(watcher) => Box::new(PollWatcherAdapter(watcher)),
         Err(error) => {
-            tracing::debug!(target: TARGET, %error, "win watcher 启动失败（降级 NullWatcher）");
+            tracing::debug!(target: TARGET, %error, "Windows clipboard watcher failed; falling back to polling");
             Box::new(NullWatcher)
         }
     }
@@ -1002,7 +1036,7 @@ fn start_platform_watcher(
     match backend.watch() {
         Ok(watcher) => Box::new(X11WatcherAdapter(watcher)),
         Err(error) => {
-            tracing::debug!(target: TARGET, %error, "x11 watcher 启动失败（降级 NullWatcher）");
+            tracing::debug!(target: TARGET, %error, "X11 clipboard watcher failed; falling back to polling");
             Box::new(NullWatcher)
         }
     }
@@ -1025,7 +1059,7 @@ fn start_platform_watcher(
     match backend.watch() {
         Ok(watcher) => Box::new(WaylandWatcherAdapter(watcher)),
         Err(error) => {
-            tracing::debug!(target: TARGET, %error, "wayland watcher 启动失败（降级 NullWatcher）");
+            tracing::debug!(target: TARGET, %error, "Wayland clipboard watcher failed; falling back to polling");
             Box::new(NullWatcher)
         }
     }
@@ -1098,26 +1132,19 @@ fn read_platform_text(
     backend: &mut Option<PlatformBackend>,
     max_bytes: u64,
 ) -> Result<FormatRead, ClipboardError> {
-    let inner = backend
-        .as_mut()
-        .map(|PlatformBackend(inner)| inner.inner.take());
-    match inner {
-        Some(Some(clipboard)) => {
-            let result = clipboard
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .read_text(max_bytes);
-            // 放回（下次拍继续用同一句柄；X11 常驻 serve 线程语义保留）。
-            if let Some(backend) = backend.as_mut() {
-                backend.0.inner = Some(clipboard);
-            }
-            result
-        }
-        _ => Err(ClipboardError::Platform {
+    let Some(clipboard) = backend
+        .as_ref()
+        .and_then(|PlatformBackend(b)| b.inner.as_ref())
+    else {
+        return Err(ClipboardError::Platform {
             action: "clipboard-read",
             reason: "unavailable".into(),
-        }),
-    }
+        });
+    };
+    clipboard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .read_text(max_bytes)
 }
 
 /// 平台读图片（feature 分派；PNG wire 字节归一化面统一）。
@@ -1131,25 +1158,19 @@ fn read_platform_image(
     backend: &mut Option<PlatformBackend>,
     max_bytes: u64,
 ) -> Result<FormatRead, ClipboardError> {
-    let inner = backend
-        .as_mut()
-        .map(|PlatformBackend(inner)| inner.inner.take());
-    match inner {
-        Some(Some(clipboard)) => {
-            let result = clipboard
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .read_image_png(max_bytes);
-            if let Some(backend) = backend.as_mut() {
-                backend.0.inner = Some(clipboard);
-            }
-            result
-        }
-        _ => Err(ClipboardError::Platform {
+    let Some(clipboard) = backend
+        .as_ref()
+        .and_then(|PlatformBackend(b)| b.inner.as_ref())
+    else {
+        return Err(ClipboardError::Platform {
             action: "clipboard-read-image",
             reason: "unavailable".into(),
-        }),
-    }
+        });
+    };
+    clipboard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .read_image_png(max_bytes)
 }
 
 /// 平台写文本（feature 分派；`WrittenMark` 基线面统一）。
@@ -1163,25 +1184,19 @@ fn write_platform_text(
     backend: &mut Option<PlatformBackend>,
     text: &str,
 ) -> Result<WrittenMark, ClipboardError> {
-    let inner = backend
-        .as_mut()
-        .map(|PlatformBackend(inner)| inner.inner.take());
-    match inner {
-        Some(Some(clipboard)) => {
-            let result = clipboard
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .write_text(text);
-            if let Some(backend) = backend.as_mut() {
-                backend.0.inner = Some(clipboard);
-            }
-            result
-        }
-        _ => Err(ClipboardError::Platform {
+    let Some(clipboard) = backend
+        .as_ref()
+        .and_then(|PlatformBackend(b)| b.inner.as_ref())
+    else {
+        return Err(ClipboardError::Platform {
             action: "clipboard-write",
             reason: "unavailable".into(),
-        }),
-    }
+        });
+    };
+    clipboard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .write_text(text)
 }
 
 #[cfg(not(any(
@@ -1246,25 +1261,19 @@ fn write_platform_image(
     backend: &mut Option<PlatformBackend>,
     png: &[u8],
 ) -> Result<WrittenMark, ClipboardError> {
-    let inner = backend
-        .as_mut()
-        .map(|PlatformBackend(inner)| inner.inner.take());
-    match inner {
-        Some(Some(clipboard)) => {
-            let result = clipboard
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .write_image_png(png);
-            if let Some(backend) = backend.as_mut() {
-                backend.0.inner = Some(clipboard);
-            }
-            result
-        }
-        _ => Err(ClipboardError::Platform {
+    let Some(clipboard) = backend
+        .as_ref()
+        .and_then(|PlatformBackend(b)| b.inner.as_ref())
+    else {
+        return Err(ClipboardError::Platform {
             action: "clipboard-write-image",
             reason: "unavailable".into(),
-        }),
-    }
+        });
+    };
+    clipboard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .write_image_png(png)
 }
 
 #[cfg(not(any(
@@ -1604,5 +1613,38 @@ mod tests {
         many.extend_from_slice(&chunk);
         let (_, clips) = split_clip_frames(&many);
         assert_eq!(clips.len(), 2, "连续 clip 帧全部剥出");
+    }
+
+    #[test]
+    fn driver_on_ack_waits_until_end_sent_on_multi_window_transfer() {
+        let mut driver = ClipDriver::new();
+        // 5 块数据，超过初始信用窗口 4 块
+        let big = vec![b'A'; 5 * 60 * 1024];
+        driver.submit(&big, 16 * 1024 * 1024).expect("submit");
+        let total_chunks = driver.pending.as_ref().expect("pending").chunks.len();
+        assert!(total_chunks > 4, "应跨越多个信用窗口：{total_chunks}");
+        let mut out = Vec::new();
+        driver.pump(&mut out);
+        // 应先发 Announce + 4 块 Chunk（不含 End）
+        assert_eq!(out.len(), 5);
+        for seq in 0u16..4 {
+            assert!(driver.on_ack(seq));
+        }
+        // 全部前 4 块已确认但后续块和 End 尚未发送：pending 不得被提前清空
+        assert!(driver.has_pending(), "未发完所有块前不应提前收尾");
+        out.clear();
+        driver.pump(&mut out);
+        let remaining = total_chunks - 4;
+        assert_eq!(out.len(), remaining + 1);
+        assert!(
+            out[..remaining]
+                .iter()
+                .all(|m| matches!(m, ClipMsg::Chunk(_)))
+        );
+        assert!(matches!(out[remaining], ClipMsg::End(_)));
+        for seq in 4..total_chunks {
+            assert!(driver.on_ack(seq as u16));
+        }
+        assert!(!driver.has_pending(), "最后一块确认且 End 已发后应正常收尾");
     }
 }

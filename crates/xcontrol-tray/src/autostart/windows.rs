@@ -48,16 +48,18 @@ impl Autostart for RunKeyAgent {
     }
 
     fn disable(&self) -> Result<(), AutostartError> {
-        // Run 子键不存在 = 未注册（幂等目标态已达成）；存在则删值。
-        // open 失败按"未注册"处理（HKCU per-user，Run 子键仅缺失去失败）。
-        let key = match CURRENT_USER.open(RUN_SUBKEY) {
+        // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) = 0x80070002：键/值不存在视为幂等成功；
+        // 其他错误（如权限不足）需显式上报，禁止吞错。
+        const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
+        let key = match CURRENT_USER.options().read().write().open(RUN_SUBKEY) {
             Ok(key) => key,
-            Err(_) => return Ok(()),
+            Err(error) if error.code().0 == HRESULT_FILE_NOT_FOUND => return Ok(()),
+            Err(error) => return Err(registry_error("registry open", error)),
         };
-        // 值不存在：remove_value 报错 → 幂等成功（目标态一致）。
         match key.remove_value(RUN_VALUE_NAME) {
             Ok(()) => Ok(()),
-            Err(_) => Ok(()),
+            Err(error) if error.code().0 == HRESULT_FILE_NOT_FOUND => Ok(()),
+            Err(error) => Err(registry_error("registry remove_value", error)),
         }
     }
 

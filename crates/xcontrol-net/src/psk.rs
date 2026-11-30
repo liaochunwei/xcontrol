@@ -36,6 +36,30 @@ pub const SALT_LEN: usize = 16;
 /// psk 长度：BLAKE3 derive-key 输出 32B（snow `Builder::psk` 直接可用）。
 pub const PSK_LEN: usize = 32;
 
+/// 从 OS CSPRNG 生成 `N` 字节密码学安全随机字节（复用 `snow` 内置的 OS RNG，零新增依赖）。
+/// 用于每设备持久化 `instance_id` 生成与向导安全码建议生成。
+#[must_use]
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    use snow::resolvers::{CryptoResolver as _, DefaultResolver};
+    let mut out = [0u8; N];
+    if let Some(mut rng) = DefaultResolver.resolve_rng()
+        && rng.try_fill_bytes(&mut out).is_ok()
+    {
+        return out;
+    }
+    // 不可达兜底（DefaultResolver 始终提供 OsRng）：混叠系统时间 + PID + 栈地址经 BLAKE3 扩展。
+    let mut hasher = blake3::Hasher::new();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_u128, |d| d.as_nanos());
+    hasher.update(&nanos.to_le_bytes());
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(&(&raw const out as usize).to_le_bytes());
+    let mut reader = hasher.finalize_xof();
+    reader.fill(&mut out);
+    out
+}
+
 /// `salt = BLAKE3-derive-key("xcontrol/salt-v1", instance_uuid)[0..16]`（docs/02 §3.1）。
 #[must_use]
 pub fn derive_salt(instance_uuid: &[u8; 16]) -> [u8; SALT_LEN] {
@@ -60,9 +84,19 @@ pub fn derive_psk(code: &str, instance_uuid: &[u8; 16]) -> Result<[u8; PSK_LEN],
     let mut p1 = [0u8; PSK_LEN];
     argon2
         .hash_password_into(code.as_bytes(), &salt, &mut p1)
-        .map_err(|_| NetError::KdfFailed)?;
-    Ok(blake3::derive_key(PSK_CONTEXT, &p1))
+        .map_err(|_| {
+            p1.fill(0);
+            std::hint::black_box(&p1);
+            NetError::KdfFailed
+        })?;
+    let psk = blake3::derive_key(PSK_CONTEXT, &p1);
+    p1.fill(0);
+    std::hint::black_box(&p1);
+    Ok(psk)
 }
+
+/// 缓存容量上限（防止长期运行缓存无限膨胀）。
+const MAX_CACHE_ENTRIES: usize = 64;
 
 /// 缓存内部状态：条目表 + 实际派生计数（观测缓存命中）。
 #[derive(Debug, Default)]
@@ -95,7 +129,7 @@ impl PskCache {
         }
     }
 
-    /// 取 PSK：命中缓存直接返回；未命中则派生一次并缓存。
+    /// 取 PSK：命中缓存直接返回；未命中则**释放锁后**派生一次再回填缓存（不阻塞并发缓存命中）。
     ///
     /// # Errors
     /// [`NetError::KdfFailed`]：同 [`derive_psk`]。
@@ -105,11 +139,59 @@ impl PskCache {
         instance_uuid: &[u8; 16],
     ) -> Result<[u8; PSK_LEN], NetError> {
         let key = cache_key(code, instance_uuid);
-        let mut inner = self.lock();
-        if let Some(psk) = inner.entries.get(&key) {
-            return Ok(*psk);
+        {
+            let inner = self.lock();
+            if let Some(psk) = inner.entries.get(&key) {
+                return Ok(*psk);
+            }
         }
         let psk = derive_psk(code, instance_uuid)?;
+        let mut inner = self.lock();
+        if let Some(existing) = inner.entries.get(&key) {
+            return Ok(*existing);
+        }
+        if inner.entries.len() >= MAX_CACHE_ENTRIES {
+            inner.entries.clear();
+        }
+        inner.entries.insert(key, psk);
+        inner.derive_count = inner.derive_count.saturating_add(1);
+        Ok(psk)
+    }
+
+    /// 异步取 PSK：缓存未命中时通过 `tokio::task::spawn_blocking` 在阻塞线程池执行
+    /// Argon2id（19 MiB），绝不阻塞 tokio async worker（docs/01 §2）。
+    ///
+    /// # Errors
+    /// [`NetError::KdfFailed`]：Argon2 派生失败或阻塞任务异常。
+    pub async fn get_or_derive_async(
+        &self,
+        code: &str,
+        instance_uuid: [u8; 16],
+    ) -> Result<[u8; PSK_LEN], NetError> {
+        let key = cache_key(code, &instance_uuid);
+        {
+            let inner = self.lock();
+            if let Some(psk) = inner.entries.get(&key) {
+                return Ok(*psk);
+            }
+        }
+        let code_owned = code.to_owned();
+        let psk = tokio::task::spawn_blocking(move || {
+            let mut owned = code_owned;
+            let res = derive_psk(&owned, &instance_uuid);
+            // SAFETY-free 尽力擦除栈/堆明文拷贝
+            unsafe_free_zero_string(&mut owned);
+            res
+        })
+        .await
+        .map_err(|_| NetError::KdfFailed)??;
+        let mut inner = self.lock();
+        if let Some(existing) = inner.entries.get(&key) {
+            return Ok(*existing);
+        }
+        if inner.entries.len() >= MAX_CACHE_ENTRIES {
+            inner.entries.clear();
+        }
         inner.entries.insert(key, psk);
         inner.derive_count = inner.derive_count.saturating_add(1);
         Ok(psk)
@@ -140,12 +222,21 @@ impl PskCache {
     }
 }
 
-/// 缓存查找键：域分离派生（不与 salt/psk 域重叠）。
+/// 缓存查找键：域分离派生（不与 salt/psk 域重叠）；计算后立即擦除明文拼接缓冲。
 fn cache_key(code: &str, instance_uuid: &[u8; 16]) -> [u8; 32] {
     let mut input = Vec::with_capacity(code.len() + instance_uuid.len());
     input.extend_from_slice(code.as_bytes());
     input.extend_from_slice(instance_uuid);
-    blake3::derive_key(CACHE_KEY_CONTEXT, &input)
+    let digest = blake3::derive_key(CACHE_KEY_CONTEXT, &input);
+    input.fill(0);
+    std::hint::black_box(&input);
+    digest
+}
+
+fn unsafe_free_zero_string(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
 }
 
 #[cfg(test)]

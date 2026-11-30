@@ -333,8 +333,8 @@ enum  FileErrCode(u8)  { NotFound = 1, PermissionDenied = 2, SourceGone = 3,
 **防护规则**（信任边界在接收端，§6.7 原则沿用）：
 
 1. `FileRefAnnounce`：**清单必须单帧承载**（帧 payload 物理上限 64KiB，§4.1）——
-   `entries.len()` ≤ 512；单 `name` ≤ 256B UTF-8 纯名（不含 `/`、不为 `.`/`..`、
-   不含 NUL——接收端物化落盘按名拼接暂存路径，目录穿越分量在协议层就地禁止）；
+   `entries.len()` ≤ 512；单 `name` ≤ 256B UTF-8 纯名（不含 `/`、`\`、`:`、不为 `.`/`..`、
+   不含 NUL 及 ASCII 控制字符——接收端物化落盘按名拼接暂存路径，跨平台目录穿越与盘符分量在协议层就地禁止）；
    编码后超帧 = 发送端编码期拒绝（`TooManyEntries` 语义，不产生分帧）。超过
    512 个顶层条目的复制（罕见）由发送端拆分为多条 announce（新 transfer_id），
    或提示用户缩减选择。`total_bytes` ≤ 协商上限（默认 2 GiB，可配，独立于

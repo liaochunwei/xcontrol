@@ -85,7 +85,14 @@ pub fn txt_properties(
     port: u16,
 ) -> Vec<(String, String)> {
     vec![
-        ("proto".to_owned(), "1.0".to_owned()),
+        (
+            "proto".to_owned(),
+            format!(
+                "{}.{}",
+                xcontrol_proto::PROTO_MAJOR,
+                xcontrol_proto::PROTO_MINOR
+            ),
+        ),
         ("id".to_owned(), hex(instance_id)),
         ("name".to_owned(), name.to_owned()),
         ("caps".to_owned(), format!("{caps:x}")),
@@ -190,14 +197,17 @@ impl Announcer {
             )))?;
             responder_port = socket.local_addr().ok().map(|addr| addr.port());
 
-            // ① XCP1? 应答任务：收探测 → 单播回应 beacon（畸形静默丢弃）。
+            // ① XCP1? 应答任务：收探测 → 单播回应 beacon（畸形静默丢弃；持续错误退避防空转）。
             let mut probe_shutdown = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
                 let mut probe_buf = [0u8; discovery::PROBE_MAGIC.len() + 64];
                 loop {
                     tokio::select! {
                         received = socket.recv_from(&mut probe_buf) => {
-                            let Ok((n, src)) = received else { continue }; // 瞬时错误跳过
+                            let Ok((n, src)) = received else {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            };
                             if let Some(reply) = discovery::probe_reply(&probe_buf[..n], &beacon) {
                                 let _ = socket.send_to(&reply, src).await;
                             }
@@ -224,7 +234,9 @@ impl Announcer {
                             broadcast_interfaces(&bytes, opts.discovery_port, &allowlist).await;
                             period = if *bc_paired.borrow_and_update() { paired } else { unpaired };
                         }
-                        _ = bc_paired.changed() => { /* 拍间生效：下拍取新周期 */ }
+                        _ = bc_paired.changed() => {
+                            period = if *bc_paired.borrow_and_update() { paired } else { unpaired };
+                        }
                         _ = bc_shutdown.changed() => break,
                     }
                 }
@@ -383,7 +395,14 @@ mod tests {
                 None => String::new(),
             }
         };
-        assert_eq!(get("proto"), "1.0");
+        assert_eq!(
+            get("proto"),
+            format!(
+                "{}.{}",
+                xcontrol_proto::PROTO_MAJOR,
+                xcontrol_proto::PROTO_MINOR
+            )
+        );
         assert_eq!(get("id"), hex(&[0xAB; 16]));
         assert_eq!(get("name"), "my-mac");
         assert_eq!(get("caps"), "9");

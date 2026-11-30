@@ -128,21 +128,22 @@ use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, GetClipboardSequenceNumber, RemoveClipboardFormatListener,
+    AddClipboardFormatListener, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    RegisterClipboardFormatW, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-    MSG, PostThreadMessageW, RegisterClassW, TranslateMessage, WINDOW_STYLE, WM_CLIPBOARDUPDATE,
-    WM_QUIT, WNDCLASSW,
+    MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW, TranslateMessage,
+    WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::error::ClipboardError;
 use crate::{
     ClipFormatPayload, ClipboardContent, ClipboardWatch, FormatRead, WrittenMark,
-    fingerprint_content, format_read_from,
+    fingerprint_content, fingerprint_rgba_image, format_read_from,
 };
 
 // ============================================================
@@ -187,6 +188,22 @@ fn retry_occupied<T>(
 /// 返回 u32（Win32 DWORD）；本模块以 u64 承载——2^32 次变化后的回绕是接受的
 /// 记录性偏差（见模块文档 ClipboardWatch 一节）。
 #[must_use]
+/// 密码管理器敏感剪贴板判定（docs/07 §5：`ExcludeClipboardContentFromMonitorProcessing`）。
+fn is_concealed() -> bool {
+    static EXCLUDE_FMT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let fmt = *EXCLUDE_FMT.get_or_init(|| {
+        // SAFETY: w! 产生编译期静态 NUL 结尾 UTF-16 指针，RegisterClipboardFormatW
+        // 线程安全且幂等，返回注册格式 id（失败返回 0）。
+        unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) }
+    });
+    if fmt == 0 {
+        return false;
+    }
+    // SAFETY: IsClipboardFormatAvailable 仅查询当前剪贴板是否包含指定格式 id，
+    // 无需打开剪贴板，任意线程安全。
+    unsafe { IsClipboardFormatAvailable(fmt) }.is_ok()
+}
+
 pub fn clipboard_sequence_number() -> u64 {
     // SAFETY: GetClipboardSequenceNumber 无参数、无前置状态（MSDN：不需要剪贴板
     // 处于打开状态）；返回值 0 仅在无法确定时出现（未初始化窗口站），按 0 作
@@ -266,6 +283,9 @@ impl WinClipboard {
     /// [`ClipboardError::Platform`]：读取真实失败（`ContentNotAvailable` 已归一化
     /// 为 [`FormatRead::NoContent`]，不在此列）。
     pub fn read_text(&mut self, max_bytes: u64) -> Result<FormatRead, ClipboardError> {
+        if is_concealed() {
+            return Ok(FormatRead::NoContent);
+        }
         let raw = match retry_occupied(OPEN_RETRY_INTERVAL, || self.clipboard.get_text()) {
             Ok(raw) => raw,
             // 空剪贴板 / 非文本（如图片）→ 常态（FR-4.1），归一化为 NoContent
@@ -297,17 +317,20 @@ impl WinClipboard {
     /// [`ClipboardError::Platform`]：落板失败（重试耗尽等）。
     pub fn write_image_png(&mut self, png: &[u8]) -> Result<WrittenMark, ClipboardError> {
         let (width, height, rgba) = crate::png_codec::decode_png_to_rgba(png)?;
-        let image = arboard::ImageData {
-            width: usize::try_from(width).map_err(|error| ClipboardError::ImageFormat {
-                reason: format!("宽度 usize 转换失败：{error}"),
-            })?,
-            height: usize::try_from(height).map_err(|error| ClipboardError::ImageFormat {
-                reason: format!("高度 usize 转换失败：{error}"),
-            })?,
-            bytes: std::borrow::Cow::Owned(rgba),
-        };
+        let fingerprint = fingerprint_rgba_image(width, height, &rgba);
+        let w = usize::try_from(width).map_err(|error| ClipboardError::ImageFormat {
+            reason: format!("宽度 usize 转换失败：{error}"),
+        })?;
+        let h = usize::try_from(height).map_err(|error| ClipboardError::ImageFormat {
+            reason: format!("高度 usize 转换失败：{error}"),
+        })?;
         retry_occupied(OPEN_RETRY_INTERVAL, || {
-            self.clipboard.set().image(image.clone())
+            let image = arboard::ImageData {
+                width: w,
+                height: h,
+                bytes: std::borrow::Cow::Borrowed(&rgba),
+            };
+            self.clipboard.set().image(image)
         })
         .map_err(|error| ClipboardError::Platform {
             action: "clipboard-write-image",
@@ -315,10 +338,7 @@ impl WinClipboard {
         })?;
         let change_count = clipboard_sequence_number();
         Ok(WrittenMark {
-            fingerprint: fingerprint_content(&ClipboardContent {
-                image_png: Some(png.to_vec()),
-                ..ClipboardContent::default()
-            }),
+            fingerprint,
             change_count,
             written_at: Instant::now(),
         })
@@ -332,6 +352,9 @@ impl WinClipboard {
     /// [`ClipboardError::Platform`]：读取真实失败（`ContentNotAvailable` 已归一化
     /// 为 [`FormatRead::NoContent`]）。
     pub fn read_image_png(&mut self, max_bytes: u64) -> Result<FormatRead, ClipboardError> {
+        if is_concealed() {
+            return Ok(FormatRead::NoContent);
+        }
         let image = match retry_occupied(OPEN_RETRY_INTERVAL, || self.clipboard.get().image()) {
             Ok(image) => image,
             Err(arboard::Error::ContentNotAvailable) => return Ok(FormatRead::NoContent),
@@ -389,6 +412,9 @@ impl WinClipboard {
     /// [`ClipboardError::Platform`]：读取真实失败（`ContentNotAvailable` 已归一化
     /// 为 [`FormatRead::NoContent`]）。
     pub fn read_html(&mut self, max_bytes: u64) -> Result<FormatRead, ClipboardError> {
+        if is_concealed() {
+            return Ok(FormatRead::NoContent);
+        }
         let html = match retry_occupied(OPEN_RETRY_INTERVAL, || self.clipboard.get().html()) {
             Ok(html) => html,
             Err(arboard::Error::ContentNotAvailable) => return Ok(FormatRead::NoContent),
@@ -556,6 +582,11 @@ impl ClipboardWatcher {
 
     /// 关停公共路径（[`ClipboardWatcher::stop`] 与 [`Drop`] 共用）。
     fn shutdown(&mut self) -> Result<(), ClipboardError> {
+        let Some(worker) = self.worker.take() else {
+            // 幂等保护：stop() 后 Drop 不再向已退出/可能复用的 thread_id 重复发
+            // WM_QUIT，也不误清空新启动 watcher 的全局共享槽。
+            return Ok(());
+        };
         // 1) 先摘共享：此后任何迟到通知在 with_shared 处短路、直接丢弃。
         if let Ok(mut slot) = LISTENER_SHARED.lock() {
             *slot = None;
@@ -565,12 +596,10 @@ impl ClipboardWatcher {
         // 消息，参数恒 (0, 0)。PostThreadMessageW 不重入剪贴板系统。
         let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         // 3) join：等待泵退出 + 监听移除 + 窗口销毁完成（都在线程内做）。
-        if let Some(worker) = self.worker.take() {
-            worker.join().map_err(|_| ClipboardError::Platform {
-                action: "watcher-stop",
-                reason: "监听线程 panic".into(),
-            })?;
-        }
+        worker.join().map_err(|_| ClipboardError::Platform {
+            action: "watcher-stop",
+            reason: "监听线程 panic".into(),
+        })?;
         Ok(())
     }
 }
@@ -667,6 +696,10 @@ fn run_listener_thread(ready_tx: Sender<Result<u32, String>>, sender: Sender<Cli
     if let Ok(mut slot) = LISTENER_SHARED.lock() {
         *slot = Some(ListenerShared { sender });
     }
+    // 确保本线程 Win32 消息队列已在握手前创建（避免宿主立即 PostThreadMessageW 丢 WM_QUIT）。
+    let mut init_msg = MSG::default();
+    // SAFETY: init_msg 为栈上合法出参；PeekMessageW(PM_NOREMOVE) 强制创建线程消息队列，无副作用。
+    let _ = unsafe { PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE) };
     // SAFETY: GetCurrentThreadId 无参数、无前置条件（返回本线程 OS id；线程 id
     // 全进程有效，供宿主 PostThreadMessageW 定址）。
     let thread_id = unsafe { GetCurrentThreadId() };

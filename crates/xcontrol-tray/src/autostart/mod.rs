@@ -46,12 +46,12 @@ pub mod macos;
 #[cfg(feature = "windows")]
 pub mod windows;
 
-/// launchd job Label / plist 文件名主干 / .desktop 文件名主干（三平台统一标识）。
-pub const LABEL: &str = "com.xcontrol";
+/// launchd job Label / plist 文件名主干 / .desktop 文件名主干（与 macOS .app / Linux 打包标识统一）。
+pub const LABEL: &str = "com.aixhc.XControl";
 /// mac LaunchAgents plist 文件名。
-pub const PLIST_FILE_NAME: &str = "com.xcontrol.plist";
+pub const PLIST_FILE_NAME: &str = "com.aixhc.XControl.plist";
 /// linux XDG autostart .desktop 文件名。
-pub const DESKTOP_FILE_NAME: &str = "com.xcontrol.desktop";
+pub const DESKTOP_FILE_NAME: &str = "com.aixhc.XControl.desktop";
 /// windows HKCU Run 键子路径（`Software\Microsoft\Windows\CurrentVersion\Run`）。
 pub const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 /// windows Run 键值名。
@@ -284,7 +284,7 @@ mod tests {
             LABEL,
             Path::new("/Applications/XControl.app/Contents/MacOS/xcontrol"),
         );
-        assert!(xml.contains("<string>com.xcontrol</string>"), "{xml}");
+        assert!(xml.contains("<string>com.aixhc.XControl</string>"), "{xml}");
         assert!(
             xml.contains("<string>/Applications/XControl.app/Contents/MacOS/xcontrol</string>")
         );
@@ -328,7 +328,7 @@ mod tests {
     /// 常量与平台规范一致（Run 子路径 / 值名 / Label）。
     #[test]
     fn constants_match_platform_conventions() {
-        assert_eq!(LABEL, "com.xcontrol");
+        assert_eq!(LABEL, "com.aixhc.XControl");
         assert_eq!(
             RUN_SUBKEY,
             "Software\\Microsoft\\Windows\\CurrentVersion\\Run"

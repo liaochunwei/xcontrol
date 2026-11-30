@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// 红线 crate：零平台依赖、零 I/O、无 tokio（docs/08 §1 红线、architecture-rules.md 红线 1）。
-const RED_LINE_CRATES: [&str; 2] = ["xcontrol-proto", "xcontrol-core"];
+const RED_LINE_CRATES: [&str; 3] = ["xcontrol-proto", "xcontrol-core", "xcontrol-i18n"];
 
 /// 白名单审查 crate（非红线）：xcontrol-config 是配置 I/O 边界（允许 std::fs 同步读写，
 /// 禁止网络 I/O 与 tokio）；xcontrol-net 是网络边界 crate（网络 I/O 与加密为其职责，
@@ -82,6 +82,11 @@ const RED_LINE_ALLOWED_DEPS: &[(&str, &[&str])] = &[
             "thiserror",
             "blake3",
         ],
+    ),
+    (
+        // 纯 std 零第三方依赖文案表（FR-6.5）
+        "xcontrol-i18n",
+        &["xcontrol-i18n"],
     ),
     (
         // xcontrol-config 首批依赖（11-15-xcontrol-config 任务过审）；
@@ -478,7 +483,12 @@ fn check_direct_deps_whitelist(
     let marked_at = violations.len();
     let allowed = allowed_deps_for(pkg)?;
 
-    let direct = cargo_tree_names(cargo, root, pkg, &["--edges", "normal,dev", "--depth", "1"])?;
+    let direct = cargo_tree_names(
+        cargo,
+        root,
+        pkg,
+        &["--edges", "normal,dev,build", "--depth", "1"],
+    )?;
     let direct_deps: Vec<&str> = direct
         .iter()
         .filter(|name| name.as_str() != pkg)

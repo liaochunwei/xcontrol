@@ -144,7 +144,7 @@ impl Rig {
             };
             must("tx on_chunk_sent", self.tx.on_chunk_sent(seq, data));
             // 接收端消费本块；Ack 即刻归还源端信用
-            let new_actions = self.rx.on_chunk(&frame);
+            let new_actions = self.rx.on_chunk(frame);
             for action in &new_actions {
                 if let FileRxAction::SendAck { seq } = action {
                     assert!(self.tx.on_ack(*seq));
@@ -273,7 +273,7 @@ fn cross_side_validation_matrix() {
     // 接收端：哈希不符 → EntryFailed 软失败（可重试），状态回收后可重新拉取
     let mut rx = FileRx::new(FileRxConfig::default(), TestClock::new());
     rx.begin_pull(3, 0, 4);
-    let _ = rx.on_chunk(&FileChunk {
+    let _ = rx.on_chunk(FileChunk {
         transfer_id: 3,
         seq: 0,
         data: vec![1, 2, 3, 4],

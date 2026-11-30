@@ -662,7 +662,7 @@ impl RelMerger {
     pub fn push(&mut self, dx: f32, dy: f32) {
         self.dx += dx;
         self.dy += dy;
-        self.count += 1;
+        self.count = self.count.saturating_add(1);
     }
 
     /// 累加并在窗口已满时先取出上一窗口累计（发送方循环使用）。

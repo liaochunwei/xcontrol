@@ -27,7 +27,7 @@ allow = [
 
 [advisories]
 version = 2
-yanked = "warn"
+yanked = "deny"
 # unmaintained ≠ 漏洞（2026-11-25 治理裁定）：gpui / zbus 传递树里一批 crate
 # （chrono / instant / ttf-parser / rustybuzz / zbus_names / zvariant 系）被
 # RustSec 标记不再维护，版本收口不在本仓库依赖面内（上游 gpui/zbus 发版才能
@@ -45,7 +45,7 @@ skip = []
 skip-tree = []
 
 [sources]
-unknown-registry = "warn"
-unknown-git = "warn"
+unknown-registry = "deny"
+unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []

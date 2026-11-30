@@ -359,6 +359,14 @@ pub struct TcpTransport {
     /// 在本缓冲——`recv` future 任意取消/重入不丢字节（回归测试
     /// `tcp_recv_cancelled_mid_frame_keeps_bytes`）。
     read_buf: Vec<u8>,
+    /// `read_buf` 中已消费前缀偏移（避免每帧 `drain(..total).collect()` 分配 + memmove）。
+    rx_pos: usize,
+    /// 堆分配的 16 KiB 临时读块（避免把 16 KiB 数组塞进 `recv()` async 状态机栈帧）。
+    rx_chunk: Box<[u8]>,
+    /// 取消安全的复用发送缓冲：若上一次 `send()` 在写半帧时被取消，下次 `send()`
+    /// 先把剩余字节排空，防止 TCP 帧边界与 Noise nonce 错位，且热路径零分配。
+    tx_buf: Vec<u8>,
+    tx_pos: usize,
 }
 
 impl TcpTransport {
@@ -370,23 +378,17 @@ impl TcpTransport {
     /// 一次（握手报文同样不该被 Nagle 拖延），此处冗余设置幂等且兜底直构场景。
     #[must_use]
     pub fn new(stream: TcpStream, secure: SecureTransport, peer: SocketAddr) -> Self {
-        // NODELAY 失败 = 流异常 → 预先标记整链关闭（构造函数不返回 Result，
-        // 保持与握手成功路径的组装简单；错误在首次收发以 Closed 体现）。
-        if stream.set_nodelay(true).is_err() {
-            return Self {
-                stream,
-                secure,
-                peer,
-                closed: true,
-                read_buf: Vec::new(),
-            };
-        }
+        let closed = stream.set_nodelay(true).is_err();
         Self {
             stream,
             secure,
             peer,
-            closed: false,
+            closed,
             read_buf: Vec::new(),
+            rx_pos: 0,
+            rx_chunk: vec![0u8; 16 * 1024].into_boxed_slice(),
+            tx_buf: Vec::new(),
+            tx_pos: 0,
         }
     }
 
@@ -396,7 +398,29 @@ impl TcpTransport {
         self.peer
     }
 
-    /// 发送一个完整报文：加密 → 长度前缀分帧 → 写出（`write_all`）。
+    /// 取消安全地把 `tx_buf[tx_pos..]` 冲刷到底层 TCP 流。
+    async fn flush_tx_buf(&mut self) -> Result<(), NetError> {
+        while self.tx_pos < self.tx_buf.len() {
+            match self.stream.write(&self.tx_buf[self.tx_pos..]).await {
+                Ok(0) => {
+                    self.closed = true;
+                    return Err(NetError::IoFailed);
+                }
+                Ok(n) => {
+                    self.tx_pos += n;
+                }
+                Err(_) => {
+                    self.closed = true;
+                    return Err(NetError::IoFailed);
+                }
+            }
+        }
+        self.tx_buf.clear();
+        self.tx_pos = 0;
+        Ok(())
+    }
+
+    /// 发送一个完整报文：加密 → 长度前缀分帧 → 取消安全写出（热路径零分配）。
     ///
     /// # Errors
     /// - [`NetError::Closed`]：本端已 shutdown 或链路已被任一错误关闭；
@@ -406,22 +430,47 @@ impl TcpTransport {
         if self.closed {
             return Err(NetError::Closed);
         }
-        // 发送端长度守卫（11-20 大图断连排查）：明文超 Noise 单报文上限时
-        // **拒绝且不触碰流**——防止任何"长度头已写/载荷未写"的半写状态造成
-        // 流错位（错位 = 后续全部 FrameInvalid）。本地错误不断链（既有测试
-        // 契约：链路未受损，后续 send 合法）；调用方（clip 分块）保证单帧
-        // ≤ 65519，此处是最后防线。
+        // 发送端长度守卫：明文超上限时拒绝且不触碰流。
         if packet.len() > crate::noise::MAX_NOISE_PLAINTEXT {
             return Err(NetError::EncryptFailed);
         }
-        let mut ciphertext = Vec::with_capacity(packet.len() + 16);
-        self.secure.encrypt_into(packet, &mut ciphertext)?;
-        framing::write_frame(&mut self.stream, &ciphertext)
-            .await
-            .inspect_err(|_| {
-                // 写失败 = 链路不可用：对齐 M1 断开语义（docs/02 §7 违规/故障即断开）。
-                self.closed = true;
-            })
+        // 若上一次 send 在写途中被取消，先排空残留帧字节再加密新报文，保序且不丢 nonce。
+        if self.tx_pos < self.tx_buf.len() {
+            self.flush_tx_buf().await?;
+        }
+        self.tx_buf.clear();
+        self.tx_pos = 0;
+        self.tx_buf.resize(framing::HEADER_LEN, 0);
+        self.secure.encrypt_into(packet, &mut self.tx_buf)?;
+        let cipher_len = self.tx_buf.len() - framing::HEADER_LEN;
+        let len_u16 = u16::try_from(cipher_len).map_err(|_| {
+            self.tx_buf.clear();
+            NetError::FrameInvalid
+        })?;
+        self.tx_buf[0..2].copy_from_slice(&framing::TRANSPORT_MAGIC.to_be_bytes());
+        self.tx_buf[2..4].copy_from_slice(&len_u16.to_be_bytes());
+        self.flush_tx_buf().await
+    }
+
+    /// 未消费读缓冲视图。
+    #[inline]
+    fn unread(&self) -> &[u8] {
+        &self.read_buf[self.rx_pos..]
+    }
+
+    /// 推进读游标，并在已空或前缀 ≥ 8 KiB 时压缩缓冲。
+    #[inline]
+    fn consume_rx(&mut self, n: usize) {
+        self.rx_pos += n;
+        if self.rx_pos >= self.read_buf.len() {
+            self.read_buf.clear();
+            self.rx_pos = 0;
+        } else if self.rx_pos >= 8 * 1024 {
+            let remaining = self.read_buf.len() - self.rx_pos;
+            self.read_buf.copy_within(self.rx_pos.., 0);
+            self.read_buf.truncate(remaining);
+            self.rx_pos = 0;
+        }
     }
 
     /// 阻塞接收一个完整报文：帧 → 解密，明文写入 `out`（覆盖内容）。
@@ -436,39 +485,26 @@ impl TcpTransport {
         if self.closed {
             return Err(NetError::Closed);
         }
-        // 取消安全（11-21 两机实测大图断连定案）：泵循环以 `tokio::select!` 轮转
-        // 收发，本 future 随时可能被取消（出站拍 tick 撞上 64KB 剪贴板块的分段
-        // 读窗）——因此**一切 socket 读必须走取消安全的单次 `read`，进度全程留
-        // 在 `read_buf`**（挂起中无字节交付，取消不丢；`read_exact` 取消即丢，
-        // 旧实现的错位源头）。帧解析状态机：缓冲够头即校验（错位尽早进重同步），
-        // 载荷齐则整帧取出解密交付；EOF：缓冲空 = 帧头起点优雅关闭 → Closed，
-        // 缓冲非空 = 帧中途截断 → IoFailed。
         loop {
-            if self.read_buf.len() >= framing::HEADER_LEN {
+            if self.unread().len() >= framing::HEADER_LEN {
                 let mut header = [0u8; framing::HEADER_LEN];
-                header.copy_from_slice(&self.read_buf[..framing::HEADER_LEN]);
+                header.copy_from_slice(&self.unread()[..framing::HEADER_LEN]);
                 match framing::decode_header(&header) {
                     Ok(len) => {
                         let total = framing::HEADER_LEN + len;
-                        if self.read_buf.len() >= total {
-                            let frame: Vec<u8> = self.read_buf.drain(..total).collect();
+                        if self.unread().len() >= total {
+                            let start = self.rx_pos + framing::HEADER_LEN;
+                            let end = self.rx_pos + total;
                             out.clear();
-                            return self
-                                .secure
-                                .decrypt_into(&frame[framing::HEADER_LEN..], out)
-                                .inspect_err(|error| {
-                                    // 解密失败 = 报文错位/密钥失配，流上位置已不可信：
-                                    // 断开（docs/02 §7）。
-                                    self.closed = true;
-                                    tracing::warn!(target: "net::transport", %error, len,
-                                        "传输态解密失败（断链，docs/02 §7）");
-                                });
+                            let res = self.secure.decrypt_into(&self.read_buf[start..end], out);
+                            self.consume_rx(total);
+                            return res.inspect_err(|error| {
+                                self.closed = true;
+                                tracing::warn!(target: "net::transport", %error, len,
+                                    "transport decryption failed; closing");
+                            });
                         }
                     }
-                    // 帧头非法 = 流错位（半写残帧/网络抖动，不是对端恶意）：丢弃
-                    // 字节重同步而非断链——11-21 两机实测"控制随大图断连不可接受"
-                    // 的裁定维持。DecryptFailed 保持断开（Noise nonce 失配 = 真错
-                    // 位，无解——但根因（取消丢字节）修复后不应再抵达此处）。
                     Err(NetError::FrameInvalid) => return self.recv_resync(out).await,
                     Err(error) => {
                         self.closed = true;
@@ -482,14 +518,17 @@ impl TcpTransport {
 
     /// 帧头非法后的重同步（`framing::read_frame_resync` 的缓冲化版本）：从错位
     /// 点起逐字节滑窗（丢弃至多 [`framing::RESYNC_SCAN_LIMIT`] 字节）找下一个
-    /// 合法帧头，读出该帧解密交付。扫描全程在 `read_buf` 内进行（不丢已读字
-    /// 节）；锁定候选 warn 观测——DecryptFailed（假 magic 被当真头）的关键诊
-    /// 断锚点。EOF 按 Closed（对齐原 `read_frame_resync`：对端优雅关闭）。
+    /// 合法帧头，读出该帧解密交付。
     async fn recv_resync(&mut self, out: &mut Vec<u8>) -> Result<(), NetError> {
-        // scan_from = 已扫过（均不合法）的窗口起点；滑窗扫描在缓冲内进行。
+        // 先将未消费数据对齐到索引 0，简化重同步游标算术。
+        if self.rx_pos > 0 {
+            let remaining = self.read_buf.len() - self.rx_pos;
+            self.read_buf.copy_within(self.rx_pos.., 0);
+            self.read_buf.truncate(remaining);
+            self.rx_pos = 0;
+        }
         let mut scan_from = 0usize;
         loop {
-            // 扫描窗口末端：最后一个完整 4B 窗口之后（不足一个头时为 0）。
             let last_window = self
                 .read_buf
                 .len()
@@ -508,26 +547,23 @@ impl TcpTransport {
                 pos += 1;
             }
             match found {
-                // 候选锁定且载荷齐：丢弃错位前缀，整帧解密交付。
                 Some((pos, len)) if self.read_buf.len() >= pos + framing::HEADER_LEN + len => {
                     let total = pos + framing::HEADER_LEN + len;
                     tracing::warn!(target: "net::transport", dropped = pos, len,
-                        "传输流错位重同步：扫描锁定候选帧头（若此后 DecryptFailed 即假 magic 误锁）");
-                    let frame: Vec<u8> = self.read_buf.drain(..total).collect();
+                        "resynced transport framing after dropped bytes");
                     out.clear();
-                    return self
+                    let res = self
                         .secure
-                        .decrypt_into(&frame[pos + framing::HEADER_LEN..], out)
-                        .inspect_err(|_| {
-                            self.closed = true;
-                        });
+                        .decrypt_into(&self.read_buf[pos + framing::HEADER_LEN..total], out);
+                    self.consume_rx(total);
+                    return res.inspect_err(|_| {
+                        self.closed = true;
+                    });
                 }
-                // 候选锁定但载荷不足：从候选位置继续读。
                 Some((pos, _)) => {
                     scan_from = pos;
                     self.fill(EofPolicy::AlwaysClosed).await?;
                 }
-                // 窗口扫尽无候选：超限 = 真链路故障；未超限 = 继续读。
                 None => {
                     if scan_end > framing::RESYNC_SCAN_LIMIT {
                         self.closed = true;
@@ -542,14 +578,17 @@ impl TcpTransport {
 
     /// 取消安全读入（单次 `read`，进度入 `read_buf`；挂起中无字节交付，取消不丢）。
     async fn fill(&mut self, policy: EofPolicy) -> Result<(), NetError> {
-        let mut chunk = [0u8; 16 * 1024];
-        let n = self.stream.read(&mut chunk).await.map_err(io_failed)?;
+        let n = self
+            .stream
+            .read(&mut self.rx_chunk)
+            .await
+            .map_err(io_failed)?;
         if n == 0 {
             self.closed = true;
             return Err(match policy {
                 EofPolicy::AlwaysClosed => NetError::Closed,
                 EofPolicy::StartClosedMidIo => {
-                    if self.read_buf.is_empty() {
+                    if self.unread().is_empty() {
                         NetError::Closed
                     } else {
                         NetError::IoFailed
@@ -557,7 +596,7 @@ impl TcpTransport {
                 }
             });
         }
-        self.read_buf.extend_from_slice(&chunk[..n]);
+        self.read_buf.extend_from_slice(&self.rx_chunk[..n]);
         Ok(())
     }
 

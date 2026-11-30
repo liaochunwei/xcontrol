@@ -52,7 +52,7 @@
 
 #![allow(unsafe_code)] // docs/08 §2：平台绑定层是唯一预期 unsafe 的位置；SAFETY 注释逐块强制。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -238,13 +238,11 @@ fn entry_anchor_clamped(point: (f64, f64)) -> (f64, f64) {
     };
     let (ox, oy) = info.origin;
     let (w, h) = info.size_points;
+    let inset_x = ANCHOR_EDGE_INSET.min(w / 2.0).max(0.0);
+    let inset_y = ANCHOR_EDGE_INSET.min(h / 2.0).max(0.0);
     (
-        point
-            .0
-            .clamp(ox + ANCHOR_EDGE_INSET, ox + w - ANCHOR_EDGE_INSET),
-        point
-            .1
-            .clamp(oy + ANCHOR_EDGE_INSET, oy + h - ANCHOR_EDGE_INSET),
+        point.0.clamp(ox + inset_x, ox + w - inset_x),
+        point.1.clamp(oy + inset_y, oy + h - inset_y),
     )
 }
 
@@ -329,6 +327,7 @@ unsafe extern "C" {
         online_displays: *mut u32,
         display_count: *mut u32,
     ) -> i32;
+    fn CGEventTapEnable(tap: *const std::ffi::c_void, enable: bool);
 }
 
 /// 在线显示器 ID 列表（两段式查询：先探测数量，再取列表）。
@@ -923,6 +922,13 @@ impl InputSink for MacInjector {
     }
 }
 
+impl Drop for MacInjector {
+    fn drop(&mut self) {
+        // 防卡键兜底：注入器释放时尽力抬起所有仍在按下的按键与鼠标按钮。
+        let _ = self.release_all();
+    }
+}
+
 // ============================================================
 // 捕获源（InputSource 实现）
 // ============================================================
@@ -971,6 +977,10 @@ pub struct CaptureSource {
     pin_point: Arc<std::sync::Mutex<Option<(f64, f64)>>>,
     /// 锚定开关（与 pin_point 配对：false = 不锚定且清空锚点）。
     pinned: Arc<AtomicBool>,
+    /// 光标隐藏引用计数守卫：确保 `hide_cursor` / `show_cursor` 严格配对，防重复调用泄漏隐藏计数。
+    cursor_hidden: Arc<AtomicBool>,
+    /// 停机请求标志：防 `ready_tx.send` 后、进入 `CFRunLoop::run_current()` 前即调用 `stop()` 造成死锁。
+    stop_requested: Arc<AtomicBool>,
     /// 回调线程的 CFRunLoop（`Send + Sync`，stop 从宿主线程发起）。
     run_loop: Arc<Mutex<Option<CFRunLoop>>>,
     worker: Option<JoinHandle<()>>,
@@ -991,10 +1001,15 @@ impl CaptureSource {
         let suppress_bits = Arc::new(AtomicBool::new(false));
         let pin_point = Arc::new(std::sync::Mutex::new(None::<(f64, f64)>));
         let pinned_bits = Arc::new(AtomicBool::new(false));
+        let cursor_hidden = Arc::new(AtomicBool::new(false));
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let tap_port_ptr = Arc::new(AtomicUsize::new(0));
         let (ready_tx, ready_rx) = channel::<Result<CFRunLoop, String>>();
         let mods_for_callback = Arc::clone(&mods_bits);
         let suppress_for_callback = Arc::clone(&suppress_bits);
-        let _pinned_for_callback = Arc::clone(&pinned_bits);
+        let stop_for_worker = Arc::clone(&stop_requested);
+        let port_for_callback = Arc::clone(&tap_port_ptr);
+        let port_for_worker = Arc::clone(&tap_port_ptr);
 
         let worker = std::thread::Builder::new()
             .name("xcontrol-capture".into())
@@ -1002,12 +1017,10 @@ impl CaptureSource {
                 let sender = sender;
                 let mods_bits = mods_for_callback;
                 let suppress = suppress_for_callback;
-                let _pinned = _pinned_for_callback;
                 // SAFETY: 无直接 FFI——CGEventTap::new 是 core-graphics 0.25 安全封装，
                 // C 回调（extern "C"）在 crate 内部把 &CGEvent 转发到本闭包并负责
                 // userInfo 指针的装箱/回收（'static 约束保证回调存活于 tap 生命周期）。
-                // 闭包 Send：只捕获 Sender<InputEvent> + Arc<AtomicU32>（均 Send）；
-                // 回调仅运行在本 tap 线程（单消费者），无跨线程可变共享。
+                // 闭包 Send：只捕获 Sender<InputEvent> + Arc 原子量（均 Send）。
                 let tap = CGEventTap::new(
                     CGEventTapLocation::Session,
                     CGEventTapPlacement::HeadInsertEventTap,
@@ -1016,6 +1029,21 @@ impl CaptureSource {
                     CGEventTapOptions::Default,
                     TAP_EVENTS.to_vec(),
                     move |_proxy: CGEventTapProxy, event_type: CGEventType, event: &CGEvent| {
+                        // 系统因超时或用户输入禁用 tap 时立即自动恢复启用，防止捕获永久静音。
+                        if matches!(
+                            event_type,
+                            CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+                        ) {
+                            let raw_port = port_for_callback.load(Ordering::Acquire);
+                            if raw_port != 0 {
+                                // SAFETY: raw_port 是当前存活 CGEventTap 的 CFMachPortRef，仅在
+                                // 回调执行期间（run_current 退出且 tap drop 之前）非零有效。
+                                unsafe {
+                                    CGEventTapEnable(raw_port as *const std::ffi::c_void, true);
+                                }
+                            }
+                            return CallbackResult::Keep;
+                        }
                         // 转换+投递恒先于吞放判定（受控时事件仍转发从机，只是
                         // Drop 阻止本地 OS 执行——KVM 重定向语义，docs/06 §2）。
                         translate_event(&sender, &mods_bits, event_type, event, &suppress);
@@ -1034,9 +1062,14 @@ impl CaptureSource {
                         return;
                     }
                 };
+                port_for_worker.store(
+                    tap.mach_port().as_concrete_TypeRef() as usize,
+                    Ordering::Release,
+                );
                 let loop_source = match tap.mach_port().create_runloop_source(0) {
                     Ok(source) => source,
                     Err(()) => {
+                        port_for_worker.store(0, Ordering::Release);
                         let _ = ready_tx.send(Err("CFMachPortCreateRunLoopSource 失败".into()));
                         return;
                     }
@@ -1049,9 +1082,13 @@ impl CaptureSource {
                 run_loop.add_source(&loop_source, common_modes);
                 tap.enable();
                 if ready_tx.send(Ok(run_loop.clone())).is_err() {
+                    port_for_worker.store(0, Ordering::Release);
                     return; // 宿主已放弃（start 出错/被丢弃）
                 }
-                CFRunLoop::run_current();
+                if !stop_for_worker.load(Ordering::Acquire) {
+                    CFRunLoop::run_current();
+                }
+                port_for_worker.store(0, Ordering::Release);
                 // run 返回（宿主 stop()）：tap 在此 drop → crate Drop 内
                 // CFMachPortInvalidate（CGEventTap 被 drop 即失效，#[must_use] 契约）。
             })
@@ -1077,6 +1114,8 @@ impl CaptureSource {
             suppress: suppress_bits,
             pin_point,
             pinned: pinned_bits,
+            cursor_hidden,
+            stop_requested,
             run_loop: Arc::new(Mutex::new(Some(run_loop))),
             worker: Some(worker),
         })
@@ -1104,7 +1143,7 @@ impl CaptureSource {
         let x = bounds.origin.x + bounds.size.width - PIN_INSET;
         let y = bounds.origin.y + bounds.size.height - PIN_INSET;
         if let Err(error) = CGDisplay::warp_mouse_cursor_position(CGPoint::new(x, y)) {
-            tracing::warn!(target: "input::macos", %error, "受控光标锚定 warp 失败（下拍重试）");
+            tracing::warn!(target: "input::macos", %error, "failed to warp cursor to anchor");
         }
     }
 
@@ -1156,19 +1195,24 @@ impl CaptureSource {
             // 期间的主控边缘命中由 app 门控一律忽略（11-24，session_rt
             // `edge_hit_allowed` 只对 `ControlDir::None` 放行）。
             self.pinned.store(true, Ordering::Relaxed);
-            if let Err(error) = main.hide_cursor() {
-                tracing::warn!(target: "input::macos", %error, "CGDisplayHideCursor 失败（macOS 26 非前台忽略——光标可见但冻结，已知限制）");
+            if !self.cursor_hidden.swap(true, Ordering::AcqRel)
+                && let Err(error) = main.hide_cursor()
+            {
+                self.cursor_hidden.store(false, Ordering::Release);
+                tracing::warn!(target: "input::macos", %error, "CGDisplayHideCursor failed");
             }
             if let Err(error) = CGDisplay::associate_mouse_and_mouse_cursor_position(false) {
-                tracing::warn!(target: "input::macos", %error, "鼠标解关联失败（尽力而为）");
+                tracing::warn!(target: "input::macos", %error, "failed to disassociate mouse and cursor");
             }
         } else {
             self.pinned.store(false, Ordering::Relaxed);
             if let Err(error) = CGDisplay::associate_mouse_and_mouse_cursor_position(true) {
-                tracing::warn!(target: "input::macos", %error, "鼠标重关联失败（尽力而为）");
+                tracing::warn!(target: "input::macos", %error, "failed to reassociate mouse and cursor");
             }
-            if let Err(error) = main.show_cursor() {
-                tracing::warn!(target: "input::macos", %error, "CGDisplayShowCursor 失败（尽力而为）");
+            if self.cursor_hidden.swap(false, Ordering::AcqRel)
+                && let Err(error) = main.show_cursor()
+            {
+                tracing::warn!(target: "input::macos", %error, "CGDisplayShowCursor failed");
             }
             // 释放落点重放（11-22 回切落点覆盖根因修复）：重关联会把光标拉到
             // **物理鼠标当前位置**（解关联期间系统持续追踪物理指针，associate
@@ -1180,7 +1224,7 @@ impl CaptureSource {
             if let Some((x, y)) = release_point
                 && let Err(error) = CGDisplay::warp_mouse_cursor_position(CGPoint::new(x, y))
             {
-                tracing::warn!(target: "input::macos", %error, "释放落点 warp 失败（光标停在物理鼠标位）");
+                tracing::warn!(target: "input::macos", %error, "failed to warp cursor on release");
             }
             // 锚点清空（下次受控重新捕获）。
             *self
@@ -1205,7 +1249,7 @@ impl CaptureSource {
             return;
         };
         if let Err(error) = CGDisplay::warp_mouse_cursor_position(CGPoint::new(x, y)) {
-            tracing::warn!(target: "input::macos", %error, "受控光标锚定 warp 失败（下拍重试）");
+            tracing::warn!(target: "input::macos", %error, "failed to warp cursor to anchor");
         }
     }
 
@@ -1232,6 +1276,11 @@ impl CaptureSource {
 
     /// 关停公共路径（[`CaptureSource::stop`] 与 [`Drop`] 共用）。
     fn shutdown(&mut self) -> Result<(), InputError> {
+        // 先恢复本地光标与鼠标关联，避免异常退出/Drop 时光标永久隐藏或失联。
+        if self.suppress.load(Ordering::Acquire) || self.cursor_hidden.load(Ordering::Acquire) {
+            self.set_suppress_local_input(false, None);
+        }
+        self.stop_requested.store(true, Ordering::Release);
         if let Some(run_loop) = self.run_loop.lock().ok().and_then(|mut slot| slot.take()) {
             run_loop.stop();
         }
@@ -1279,30 +1328,6 @@ fn translate_event(
     let emit = |event: InputEvent| {
         let _ = sender.send(event);
     };
-    // HID 物理位置探针（11-22 KDE 触发角排查；1/s 节流）：打印捕获事件的
-    // location（HID 合成位置）——受控期用户推角落时，本值直接揭示 mac 物理
-    // 指针是否被屏幕边界钳位（钳位 = delta 断供实锤；持续增长 = 无钳位）。
-    if matches!(
-        event_type,
-        CGEventType::MouseMoved | CGEventType::LeftMouseDragged
-    ) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static LAST_PROBE_MS: AtomicU64 = AtomicU64::new(0);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        let last = LAST_PROBE_MS.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(last) >= 1000
-            && LAST_PROBE_MS
-                .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            let loc = event.location();
-            tracing::info!(target: "input::macos",
-                x = loc.x, y = loc.y, ?event_type,
-                "HID 事件位置探针（受控期物理指针轨迹观测）");
-        }
-    }
     match event_type {
         CGEventType::KeyDown | CGEventType::KeyUp => {
             // keycode 字段即 kVK（u16 值域内）；i64→u16 截断仅为防御，正常值不截断。

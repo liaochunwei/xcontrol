@@ -49,7 +49,8 @@ const USAGE: &str = "\
 xcontrol-cli — XControl headless / 调试入口（无 UI）
 
 用法：
-  xcontrol-cli --status [--json] [--log-tail N]
+  xcontrol-cli --status [--config PATH] [--json] [--log-tail N]
+  xcontrol-cli -V | --version
   xcontrol-cli -h | --help
 
 子命令：
@@ -58,6 +59,7 @@ xcontrol-cli — XControl headless / 调试入口（无 UI）
                   不联网：仅回环 TCP connect 与本地文件读取。
 
 --status 参数：
+  --config PATH   指定配置文件路径（缺省读系统标准配置目录）
   --json          机器可读 JSON 输出（config/process/logs 三节）
   --log-tail N    日志尾部行数（默认 20，上限 1000）
 
@@ -70,8 +72,10 @@ xcontrol-cli — XControl headless / 调试入口（无 UI）
 /// 解析后的参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Args {
-    /// `--status`（含 `--json` / `--log-tail`）。
+    /// `--status`（含 `--config` / `--json` / `--log-tail`）。
     Status {
+        /// 显式配置文件路径（None = 默认路径）。
+        config: Option<PathBuf>,
         /// JSON 输出开关。
         json: bool,
         /// 日志尾部行数（已归一化：缺省 20）。
@@ -81,14 +85,22 @@ enum Args {
 
 fn main() -> anyhow::Result<()> {
     match parse_args(std::env::args_os().skip(1))? {
-        None => Ok(()), // --help 已打印
-        Some(Args::Status { json, log_tail }) => run_status(json, log_tail),
+        None => Ok(()), // --help / --version 已打印
+        Some(Args::Status {
+            config,
+            json,
+            log_tail,
+        }) => run_status(config.as_deref(), json, log_tail),
     }
 }
 
 /// `--status` 执行体：本地只读查询 + 结构化输出（人类可读或 JSON）。
-fn run_status(as_json: bool, log_tail: usize) -> anyhow::Result<()> {
-    let (config, config_path, config_found) = load_local_config()?;
+fn run_status(
+    config_override: Option<&Path>,
+    as_json: bool,
+    log_tail: usize,
+) -> anyhow::Result<()> {
+    let (config, config_path, config_found) = load_local_config(config_override)?;
     let listening = probe_port(config.net.port);
     let log_dir = default_data_dir().map(|data_dir| logs_dir(&data_dir));
     let (log_file, tail) = match &log_dir {
@@ -133,16 +145,26 @@ struct StatusSnapshot<'a> {
     listening: bool,
 }
 
-/// 读默认配置（文件缺失 → 默认配置 + `config_found=false`；解析/校验错误照常
-/// 上抛——见模块文档"配置读取"节）。
-fn load_local_config() -> anyhow::Result<(Config, Option<PathBuf>, bool)> {
-    match default_config_path() {
-        Some(path) if path.exists() => {
-            let config =
-                load(&path).with_context(|| format!("读取配置失败（{}）", path.display()))?;
-            Ok((config, Some(path), true))
+/// 读配置（文件缺失 → 默认配置 + `config_found=false`，直接匹配 NotFound 避免 TOCTOU；
+/// 解析/校验错误照常上抛；显式 `--config` 缺失时同样显式报错）。
+fn load_local_config(
+    config_override: Option<&Path>,
+) -> anyhow::Result<(Config, Option<PathBuf>, bool)> {
+    let explicit = config_override.is_some();
+    let Some(path) = config_override
+        .map(Path::to_path_buf)
+        .or_else(default_config_path)
+    else {
+        return Ok((Config::default(), None, false));
+    };
+    match load(&path) {
+        Ok(config) => Ok((config, Some(path), true)),
+        Err(xcontrol_config::ConfigError::Io { source, .. })
+            if !explicit && source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok((Config::default(), None, false))
         }
-        _ => Ok((Config::default(), None, false)),
+        Err(error) => Err(error).with_context(|| format!("读取配置失败（{}）", path.display())),
     }
 }
 
@@ -181,14 +203,48 @@ fn collect_log_tail_from(dir: &Path, n: usize) -> (Option<PathBuf>, Vec<String>)
     }
 }
 
-/// 读文件最后 n 行（逐日滚动文件量级为 MB 级，整读后取尾——简单可靠，
-/// 内存压力可控；分块反向读取属 M6 观测打磨）。
+/// 从文件末尾分块反向读取最后 `n` 行（避免对几十 MB 级 debug 日志整文件读入内存）。
 fn tail_lines(path: &Path, n: usize) -> anyhow::Result<Vec<String>> {
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("读取日志失败（{}）", path.display()))?;
-    let total = content.lines().count();
-    let skip = total.saturating_sub(n);
-    Ok(content.lines().skip(skip).map(str::to_owned).collect())
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("打开日志失败（{}）", path.display()))?;
+    let file_len = file
+        .metadata()
+        .with_context(|| format!("读取日志元数据失败（{}）", path.display()))?
+        .len();
+    if file_len == 0 {
+        return Ok(Vec::new());
+    }
+    const CHUNK_SIZE: u64 = 8 * 1024;
+    let mut pos = file_len;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut newline_count = 0usize;
+    let mut total_bytes = 0usize;
+    while pos > 0 && newline_count <= n {
+        let step = pos.min(CHUNK_SIZE);
+        pos -= step;
+        file.seek(SeekFrom::Start(pos))
+            .with_context(|| format!("定位日志失败（{}）", path.display()))?;
+        let mut buf = vec![0u8; step as usize];
+        file.read_exact(&mut buf)
+            .with_context(|| format!("读取日志失败（{}）", path.display()))?;
+        newline_count += buf.iter().filter(|&&b| b == b'\n').count();
+        total_bytes += buf.len();
+        chunks.push(buf);
+    }
+    let mut tail_bytes = Vec::with_capacity(total_bytes);
+    for chunk in chunks.into_iter().rev() {
+        tail_bytes.extend_from_slice(&chunk);
+    }
+    let content = String::from_utf8_lossy(&tail_bytes);
+    let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
+    if lines.len() > n {
+        lines.drain(..lines.len() - n);
+    }
+    Ok(lines)
 }
 
 /// 组装 `--json` 输出（结构契约：`config` / `process` / `logs` 三节；
@@ -326,6 +382,7 @@ fn role_label(role: Role) -> &'static str {
 /// 返回 `Ok(None)` = 已打印 `--help`（进程以 0 退出）。
 fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Option<Args>> {
     let mut status = false;
+    let mut config: Option<PathBuf> = None;
     let mut json = false;
     let mut log_tail: Option<usize> = None;
     let mut iter = args.peekable();
@@ -339,7 +396,15 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Option<Arg
                 println!("{USAGE}");
                 return Ok(None);
             }
+            "-V" | "--version" => {
+                println!("xcontrol-cli {}", env!("CARGO_PKG_VERSION"));
+                return Ok(None);
+            }
             "--status" => status = true,
+            "--config" => {
+                let value = next_value(&mut iter, &arg)?;
+                config = Some(PathBuf::from(value));
+            }
             "--json" => json = true,
             "--log-tail" => {
                 let value = next_value(&mut iter, &arg)?;
@@ -362,12 +427,16 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Option<Arg
         if json {
             anyhow::bail!("--json 需要与 --status 一起使用（--help 查看用法）");
         }
+        if config.is_some() {
+            anyhow::bail!("--config 需要与 --status 一起使用（--help 查看用法）");
+        }
         if log_tail.is_some() {
             anyhow::bail!("--log-tail 需要与 --status 一起使用（--help 查看用法）");
         }
         anyhow::bail!("缺少子命令：--status（--help 查看用法）");
     }
     Ok(Some(Args::Status {
+        config,
         json,
         log_tail: log_tail.unwrap_or(DEFAULT_LOG_TAIL),
     }))
@@ -431,21 +500,31 @@ mod tests {
         assert_eq!(
             parsed,
             Args::Status {
+                config: None,
                 json: false,
                 log_tail: DEFAULT_LOG_TAIL
             }
         );
 
-        let parsed = parse_args(args(&["--status", "--json", "--log-tail", "50"]))
-            .expect("解析成功")
-            .expect("非 help");
+        let parsed = parse_args(args(&[
+            "--status",
+            "--config",
+            "/tmp/custom.toml",
+            "--json",
+            "--log-tail",
+            "50",
+        ]))
+        .expect("解析成功")
+        .expect("非 help");
         assert_eq!(
             parsed,
             Args::Status {
+                config: Some(PathBuf::from("/tmp/custom.toml")),
                 json: true,
                 log_tail: 50
             }
         );
+        assert!(parse_args(args(&["--version"])).expect("version").is_none());
     }
 
     /// 拒绝面：未知参数 / 缺子命令 / 孤立旗标 / 非法行数——中文错误文案。

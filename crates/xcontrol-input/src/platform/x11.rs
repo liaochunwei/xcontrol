@@ -647,13 +647,14 @@ impl X11Injector {
         if notches == 0 {
             return Ok(()); // 纯小数余量：无可注入整数格
         }
+        let notches = notches.clamp(-128, 128);
         let Some(button) = x_wheel_button(axis, notches) else {
             return Err(SinkError::Failed {
                 action: "inject",
                 reason: format!("滚轮格数 {notches} 无对应 X 按钮（axis {axis:?}）"),
             });
         };
-        for _ in 0..notches.abs() {
+        for _ in 0..notches.unsigned_abs() {
             self.fake_input(X_EVENT_BUTTON_PRESS, button, 0, 0, "inject")?;
             self.fake_input(X_EVENT_BUTTON_RELEASE, button, 0, 0, "inject")?;
         }
@@ -700,15 +701,22 @@ impl X11Injector {
                 }
             }
         }
-        // 逐字符注入（同一连接的请求流天然保序 = 因果顺序）。
+        // 逐字符注入（确保 Shift 即使在字符注入失败时也必然释放，防卡键）。
         for (keycode, needs_shift) in plan {
+            let mut shift_down = false;
             if needs_shift && let Some(shift) = shift_keycode {
                 self.fake_input(X_EVENT_KEY_PRESS, shift, 0, 0, "inject")?;
+                shift_down = true;
             }
-            self.fake_input(X_EVENT_KEY_PRESS, keycode, 0, 0, "inject")?;
-            self.fake_input(X_EVENT_KEY_RELEASE, keycode, 0, 0, "inject")?;
-            if needs_shift && let Some(shift) = shift_keycode {
-                self.fake_input(X_EVENT_KEY_RELEASE, shift, 0, 0, "inject")?;
+            let key_res = self
+                .fake_input(X_EVENT_KEY_PRESS, keycode, 0, 0, "inject")
+                .and_then(|()| self.fake_input(X_EVENT_KEY_RELEASE, keycode, 0, 0, "inject"));
+            if shift_down && let Some(shift) = shift_keycode {
+                let release_res = self.fake_input(X_EVENT_KEY_RELEASE, shift, 0, 0, "inject");
+                key_res?;
+                release_res?;
+            } else {
+                key_res?;
             }
         }
         Ok(())
@@ -876,8 +884,15 @@ impl InputSink for X11Injector {
         let y = pointer_snap_normalized(py, max_y);
         // 探针（验证面）：原始坐标随行——回切"差一点不到缘"的实测分辨入口。
         tracing::debug!(target: "input::x11",
-            px, py, max_x, max_y, nx = x, ny = y, "受控光标采样（XQueryPointer）");
+            px, py, max_x, max_y, nx = x, ny = y, "controlled cursor sample (XQueryPointer)");
         Some((x, y))
+    }
+}
+
+impl Drop for X11Injector {
+    fn drop(&mut self) {
+        // 防卡键兜底：注入器销毁时尽力释放已按下键位与鼠标按钮。
+        let _ = self.release_all();
     }
 }
 
@@ -1025,23 +1040,24 @@ impl X11CaptureSource {
         if let Some(state) = slot.as_mut()
             && state.grabbed
         {
-            // ungrab：time 恒 CURRENT_TIME。XGrabKeyboard 的积压键盘事件随后排空。
-            state
-                .conn
-                .ungrab_pointer(x11rb::CURRENT_TIME)
-                .map_err(|error| InputError::Platform {
-                    action: "ungrab",
-                    reason: format!("ungrab_pointer 失败：{error}"),
-                })?;
-            state
-                .conn
-                .ungrab_keyboard(x11rb::CURRENT_TIME)
-                .map_err(|error| InputError::Platform {
-                    action: "ungrab",
-                    reason: format!("ungrab_keyboard 失败：{error}"),
-                })?;
+            // ungrab：尽力同时释放指针与键盘抓取并 flush，避免任一失败导致另一侧永久卡抓。
+            let ptr_res = state.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+            let kbd_res = state.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+            let _ = state.conn.flush();
             state.grabbed = false;
             drain_events(&state.conn);
+            if let Err(error) = ptr_res {
+                return Err(InputError::Platform {
+                    action: "ungrab",
+                    reason: format!("ungrab_pointer 失败：{error}"),
+                });
+            }
+            if let Err(error) = kbd_res {
+                return Err(InputError::Platform {
+                    action: "ungrab",
+                    reason: format!("ungrab_keyboard 失败：{error}"),
+                });
+            }
         }
         Ok(())
     }
@@ -1725,11 +1741,13 @@ fn run_hotkey_grab_thread(
         for variant_bits in LOCK_VARIANT_BITS {
             let mask_bits = base_bits | variant_bits;
             let mask = ModMask::from(mask_bits);
-            // SAFETY: 无——x11rb 安全绑定。grab 是服务器全局副作用：失败即
-            // 回滚（下方统一 ungrab），fail loud。
-            if let Err(error) =
-                conn.grab_key(false, root, mask, keycode, GrabMode::ASYNC, GrabMode::ASYNC)
-            {
+            // 调用 .check() 同步捕获 BadAccess 等服务端错误，冲突时完整回滚已注册热键。
+            let grab_res =
+                match conn.grab_key(false, root, mask, keycode, GrabMode::ASYNC, GrabMode::ASYNC) {
+                    Ok(cookie) => cookie.check().map_err(|e| e.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+            if let Err(error) = grab_res {
                 rollback_grabs(&conn, root, &registered);
                 let _ = conn.destroy_window(stop_window);
                 let _ = conn.sync();

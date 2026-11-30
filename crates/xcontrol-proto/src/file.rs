@@ -61,15 +61,15 @@ impl FileEntry {
     pub const MAX_NAME_BYTES: usize = 256;
 
     /// 名称合法性（编码与解码两侧行为一致）：
-    /// 非空、≤ 256B、不含 `/`、不为 `.`/`..`、不含 NUL。
+    /// 非空、≤ 256B、不含 `/` 与 `\` 与 `:`、不为 `.`/`..`、不含 NUL 或 ASCII 控制字符。
     #[must_use]
     pub fn is_valid_name(name: &str) -> bool {
         !name.is_empty()
             && name.len() <= Self::MAX_NAME_BYTES
-            && !name.contains('/')
+            && !name.contains(['/', '\\', ':', '\0'])
             && name != "."
             && name != ".."
-            && !name.contains('\0')
+            && !name.bytes().any(|b| b < 0x20 || b == 0x7F)
     }
 
     /// 校验名称，违规返回 [`ProtoError::FileNameInvalid`]。

@@ -122,15 +122,18 @@ echo "OK"
 
 OUT_BASE="target/pkg/linux/XControl-$VERSION-$ARCH"
 run_appimagetool() {
-    # $1 = 工具调用方式（命令或已下载的 AppImage 路径）
+    # $1 = 工具路径；仅当目标是 *.AppImage 时才传 --appimage-extract-and-run，
+    # 避免对系统包管理器安装的普通 /usr/bin/appimagetool 误传非法参数。
     echo "==> appimagetool 打包（$1）"
     rm -f "$OUT_BASE.AppImage" "$OUT_BASE.AppImage.dig" 2>/dev/null || true
-    if [ -f "$1" ]; then
-        # AppImage 形态的工具：--appimage-extract-and-run 免 FUSE 挂载。
-        ARCH="$ARCH" "$1" --appimage-extract-and-run "$APPDIR" "$OUT_BASE.AppImage"
-    else
-        ARCH="$ARCH" "$1" "$APPDIR" "$OUT_BASE.AppImage"
-    fi
+    case "$1" in
+        *.AppImage)
+            ARCH="$ARCH" "$1" --appimage-extract-and-run "$APPDIR" "$OUT_BASE.AppImage"
+            ;;
+        *)
+            ARCH="$ARCH" "$1" "$APPDIR" "$OUT_BASE.AppImage"
+            ;;
+    esac
 }
 
 TOOL=""
@@ -138,21 +141,25 @@ if command -v appimagetool >/dev/null 2>&1; then
     TOOL="$(command -v appimagetool)"
 elif [ -n "${APPIMAGETOOL:-}" ] && [ -f "$APPIMAGETOOL" ]; then
     TOOL="$APPIMAGETOOL"
-else
+elif [ "${APPIMAGETOOL_ALLOW_DOWNLOAD:-0}" = "1" ]; then
+    # 供应链安全：默认不从网络自动下载未验签的二进制；确需自动下载时显式传
+    # APPIMAGETOOL_ALLOW_DOWNLOAD=1 并提供 APPIMAGETOOL_SHA256 校验。
     TOOL_DL="target/pkg/linux/appimagetool-$ARCH.AppImage"
-    echo "==> 未找到 appimagetool，尝试官方工具下载（可设 APPIMAGETOOL 跳过）"
+    if [ -z "${APPIMAGETOOL_SHA256:-}" ]; then
+        echo "错误：APPIMAGETOOL_ALLOW_DOWNLOAD=1 必须同时设置 APPIMAGETOOL_SHA256 校验值" >&2
+        exit 1
+    fi
     if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
         URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$ARCH.AppImage"
         mkdir -p "$(dirname "$TOOL_DL")"
         if command -v curl >/dev/null 2>&1; then
-            curl -fsSL -o "$TOOL_DL" "$URL" || true
+            curl -fsSL -o "$TOOL_DL" "$URL"
         else
-            wget -qO "$TOOL_DL" "$URL" || true
+            wget -qO "$TOOL_DL" "$URL"
         fi
-        if [ -f "$TOOL_DL" ]; then
-            chmod 755 "$TOOL_DL"
-            TOOL="$TOOL_DL"
-        fi
+        echo "${APPIMAGETOOL_SHA256}  ${TOOL_DL}" | sha256sum -c -
+        chmod 755 "$TOOL_DL"
+        TOOL="$TOOL_DL"
     fi
 fi
 

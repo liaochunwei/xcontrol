@@ -137,8 +137,8 @@ impl<'s, C: Clock> Dispatcher<'s, C> {
                 Ok(None) => FramePayload::Unknown { kind },
                 Err(error) => return Err(RouteError::Decode(error)),
             }
-        } else if is_clip_kind(kind) {
-            // 剪贴板消息属独立通道；出现在输入/控制连接 = 错误通道（会话按违规处理）。
+        } else if is_clip_kind(kind) || xcontrol_proto::frame::is_file_kind(kind) {
+            // 剪贴板/文件消息属独立通道；出现在输入/控制连接 = 错误通道（会话按违规处理）。
             FramePayload::Clip { kind }
         } else {
             FramePayload::Unknown { kind }
@@ -326,8 +326,8 @@ mod tests {
         let clock = TestClock::new();
         let mut session = running_client(clock.clone());
         let mut stream = key_frame(0x04);
-        // 未知 kind（未来 minor 新增）：按 len 跳过
-        stream.extend_from_slice(&xcontrol_proto::encode_frame(2, 0x60, &[1, 2, 3]).unwrap());
+        // 未知 kind（未来 minor 新增，避开 0x58–0x60 文件域）：按 len 跳过
+        stream.extend_from_slice(&xcontrol_proto::encode_frame(2, 0x7F, &[1, 2, 3]).unwrap());
         CtrlMsg::Ping { ts_ms: 42 }
             .encode_frame_into(3, &mut stream)
             .unwrap();

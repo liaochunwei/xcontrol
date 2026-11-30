@@ -25,6 +25,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -85,6 +86,7 @@ pub struct LoggingGuard {
 #[derive(Debug, Clone, Default)]
 pub struct LogBuffer {
     lines: Arc<Mutex<VecDeque<String>>>,
+    version: Arc<AtomicU64>,
 }
 
 impl LogBuffer {
@@ -94,6 +96,12 @@ impl LogBuffer {
         Self::default()
     }
 
+    /// 单调版本号（每次 push / clear 递增；UI 用于跳过无变更时的 500 行克隆）。
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
     /// 追加一行（超容量淘汰最旧）。
     pub fn push(&self, line: String) {
         let mut lines = self.lock();
@@ -101,6 +109,7 @@ impl LogBuffer {
             lines.pop_front();
         }
         lines.push_back(line);
+        self.version.fetch_add(1, Ordering::Release);
     }
 
     /// 全部行（渲染用快照；旧→新顺序）。
@@ -112,6 +121,7 @@ impl LogBuffer {
     /// 清空缓冲（关于页「清空日志文件」按钮同步清页面显示——11-21 实测反馈）。
     pub fn clear(&self) {
         self.lock().clear();
+        self.version.fetch_add(1, Ordering::Release);
     }
 
     /// 行数（UI 变更检测用）。
@@ -404,16 +414,16 @@ fn spawn_daily_cleaner(logs_dir: &Path) {
             loop {
                 match clean_old_logs(&dir, SystemTime::now(), retention) {
                     Ok(0) => {}
-                    Ok(removed) => tracing::info!(target: "app::log", removed,
-                        days = LOG_RETENTION_DAYS, "滚动日志清理完成"),
+                    Ok(removed) => tracing::debug!(target: "app::log", removed,
+                        days = LOG_RETENTION_DAYS, "cleaned expired rotating log files"),
                     Err(error) => tracing::warn!(target: "app::log", %error,
-                        "滚动日志清理失败（目录不可读？下一周期重试）"),
+                        "failed to clean expired rotating log files"),
                 }
                 std::thread::sleep(CLEANUP_INTERVAL);
             }
         });
     if let Err(error) = spawned {
-        tracing::warn!(target: "app::log", %error, "日志清理线程创建失败（跳过周期清理）");
+        tracing::warn!(target: "app::log", %error, "failed to spawn log retention thread");
     }
 }
 
@@ -449,24 +459,24 @@ pub fn set_level(level: LogLevel) -> bool {
     let directives = directive_string(level, std::env::var("XCONTROL_LOG").ok().as_deref());
     let Some(handle) = RELOAD_HANDLE.get() else {
         tracing::warn!(target: "app::log", level = level.as_str(),
-            "日志级别热改不可用（subscriber 未装配 reload 层），级别维持启动值");
+            "log level reload unavailable; keeping startup level");
         return false;
     };
     let new_filter = match EnvFilter::try_new(&directives) {
         Ok(filter) => filter,
         Err(error) => {
             tracing::warn!(target: "app::log", %error, level = level.as_str(),
-                "日志级别指令解析失败（维持原级别）");
-            return false;
+                "XCONTROL_LOG contains invalid directives; applied valid subset");
+            EnvFilter::builder().parse_lossy(&directives)
         }
     };
     let applied = handle.modify(|filter| *filter = new_filter).is_ok();
     if applied {
         tracing::info!(target: "app::log", level = level.as_str(),
-            "日志级别已热改（EnvFilter 重建，XCONTROL_LOG 追加指令保留）");
+            "log level updated");
     } else {
         tracing::warn!(target: "app::log", level = level.as_str(),
-            "日志级别热改失败（reload 句柄失效——subscriber 已回收？）");
+            "failed to reload log filter");
     }
     applied
 }

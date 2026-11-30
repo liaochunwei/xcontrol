@@ -91,7 +91,7 @@ use objc2_foundation::{NSArray, NSString, NSURL};
 use crate::error::ClipboardError;
 use crate::{
     ClipFormatPayload, ClipboardContent, ClipboardWatch, FormatRead, WrittenMark,
-    fingerprint_bytes, fingerprint_content, format_read_from,
+    fingerprint_bytes, fingerprint_content, fingerprint_rgba_image, format_read_from,
 };
 
 /// 默认轮询间隔：250ms（docs/04 §4；macOS 无剪贴板通知 API，rustdesk 同款
@@ -140,10 +140,23 @@ pub fn ns_change_count() -> u64 {
 /// ns_change_count → __psynch_mutexwait；真机 Mac 作为**接收方**挂板同样
 /// 必死，近期未暴露只因测试都是 Mac 当发送方）。
 fn ns_change_count_locked() -> u64 {
-    let count = NSPasteboard::generalPasteboard().changeCount();
-    // NSInteger = isize；changeCount 恒 >= 0（内部版本号语义），负值只可能是
-    // 平台异常——兜底 0 保持基准不动。
-    u64::try_from(count).unwrap_or(0)
+    autoreleasepool(|_| {
+        let count = NSPasteboard::generalPasteboard().changeCount();
+        // NSInteger = isize；changeCount 恒 >= 0（内部版本号语义），负值只可能是
+        // 平台异常——兜底 0 保持基准不动。
+        u64::try_from(count).unwrap_or(0)
+    })
+}
+
+/// 密码管理器敏感剪贴板判定（docs/07 §5：`org.nspasteboard.ConcealedType`）。
+/// 调用方已持 [`pasteboard_gate`]。
+fn is_concealed_locked() -> bool {
+    autoreleasepool(|_| {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        let concealed = NSString::from_str("org.nspasteboard.ConcealedType");
+        let types = NSArray::from_slice(&[&*concealed]);
+        pasteboard.availableTypeFromArray(&types).is_some()
+    })
 }
 
 // ============================================================
@@ -164,6 +177,9 @@ impl MacClipboard {
     /// # Errors
     /// [`ClipboardError::Platform`]：剪贴板会话创建失败。
     pub fn new() -> Result<Self, ClipboardError> {
+        let _gate = pasteboard_gate()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let clipboard = arboard::Clipboard::new().map_err(|error| ClipboardError::Platform {
             action: "clipboard-init",
             reason: error.to_string(),
@@ -181,15 +197,17 @@ impl MacClipboard {
     /// # Errors
     /// [`ClipboardError::Platform`]：NSPasteboard 写入失败。
     pub fn write_text(&mut self, text: &str) -> Result<WrittenMark, ClipboardError> {
+        let _gate = pasteboard_gate()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.clipboard
             .set_text(text)
             .map_err(|error| ClipboardError::Platform {
                 action: "clipboard-write",
                 reason: error.to_string(),
             })?;
-        // 写入后立即采样基准（NSPasteboard 写入同步递增 changeCount；
-        // arboard 的 mac 写入路径是 declareTypes + setString，返回即计数已推进）。
-        let change_count = ns_change_count();
+        // 写入后立即采样基准（已持 gate，走 locked 变体防自死锁）。
+        let change_count = ns_change_count_locked();
         Ok(WrittenMark {
             // 指纹统一走 fingerprint_content 规范形（M5 起三格式单一入口；
             // LF 归一化语义与 M2 fingerprint(text) 一致——normalize_to_lf 对
@@ -205,15 +223,21 @@ impl MacClipboard {
 
     /// 读取文本并按上限归一化（FR-4.1 空剪贴板常态 + FR-4.5 超限信号）。
     ///
-    /// 空剪贴板 / 非文本内容 → [`FormatRead::NoContent`]（**常态不是错误**，
-    /// FR-4.1）；超过 `max_bytes`（协商上限，FR-4.5 可配）→
-    /// [`FormatRead::Oversize`]（携带实际长度，**不截断不外发**，提示由上层 UI
-    /// 做）；内容只读一次。
+    /// 空剪贴板 / 非文本内容 / 密码管理器 Concealed 标记 → [`FormatRead::NoContent`]
+    /// （**常态不是错误**，FR-4.1 / docs/07 §5）；超过 `max_bytes`（协商上限，
+    /// FR-4.5 可配）→ [`FormatRead::Oversize`]（携带实际长度，**不截断不外发**，
+    /// 提示由上层 UI 做）；内容只读一次。
     ///
     /// # Errors
     /// [`ClipboardError::Platform`]：读取被占用等真实失败（`ContentNotAvailable`
     /// 已归一化为 [`FormatRead::NoContent`]，不在此列）。
     pub fn read_text(&mut self, max_bytes: u64) -> Result<FormatRead, ClipboardError> {
+        let _gate = pasteboard_gate()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_concealed_locked() {
+            return Ok(FormatRead::NoContent);
+        }
         match self.clipboard.get_text() {
             Ok(text) => Ok(format_read_from(
                 Some(ClipFormatPayload::Text(text)),
@@ -233,7 +257,7 @@ impl MacClipboard {
     ///
     /// 读回路径（[`MacClipboard::read_image_png`]）经 TIFF → RGBA → 重编码 PNG，
     /// **PNG 字节必然不同、像素 round-trip 无损**（不透明图片；透明像素预乘例外
-    /// 见模块文档）——指纹取 RGBA 规范形（[`crate::fingerprint_content`]，
+    /// 见模块文档）——指纹取 RGBA 规范形（[`crate::fingerprint_rgba_image`]，
     /// [`crate::png_codec`] 模块文档）。
     ///
     /// 消费方应把返回的 [`WrittenMark`] 交给 [`crate::EchoFilter::note_written`]。
@@ -243,6 +267,7 @@ impl MacClipboard {
     /// [`ClipboardError::Platform`]：NSPasteboard 写入失败。
     pub fn write_image_png(&mut self, png: &[u8]) -> Result<WrittenMark, ClipboardError> {
         let (width, height, rgba) = crate::png_codec::decode_png_to_rgba(png)?;
+        let fingerprint = fingerprint_rgba_image(width, height, &rgba);
         let image = arboard::ImageData {
             width: usize::try_from(width).map_err(|error| ClipboardError::ImageFormat {
                 reason: format!("宽度 usize 转换失败：{error}"),
@@ -252,6 +277,9 @@ impl MacClipboard {
             })?,
             bytes: std::borrow::Cow::Owned(rgba),
         };
+        let _gate = pasteboard_gate()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.clipboard
             .set()
             .image(image)
@@ -259,12 +287,9 @@ impl MacClipboard {
                 action: "clipboard-write-image",
                 reason: error.to_string(),
             })?;
-        let change_count = ns_change_count();
+        let change_count = ns_change_count_locked();
         Ok(WrittenMark {
-            fingerprint: fingerprint_content(&ClipboardContent {
-                image_png: Some(png.to_vec()),
-                ..ClipboardContent::default()
-            }),
+            fingerprint,
             change_count,
             written_at: Instant::now(),
         })
@@ -273,22 +298,30 @@ impl MacClipboard {
     /// 读取图片（FR-4.2）：arboard `get().image()`（TIFF → RGBA）→ 编码 PNG
     /// 并按上限归一化。
     ///
-    /// 空剪贴板 / 无图片内容 → [`FormatRead::NoContent`] 常态；超过 `max_bytes`
-    /// → [`FormatRead::Oversize`]（携带 PNG 字节长度，不截断不外发）。
+    /// 空剪贴板 / 无图片内容 / 密码管理器 Concealed 标记 → [`FormatRead::NoContent`]
+    /// 常态；超过 `max_bytes` → [`FormatRead::Oversize`]（携带 PNG 字节长度，不截断不外发）。
     ///
     /// # Errors
     /// [`ClipboardError::ImageFormat`]：RGBA → PNG 编码失败；
     /// [`ClipboardError::Platform`]：读取真实失败（`ContentNotAvailable` 已归一化
     /// 为 [`FormatRead::NoContent`]）。
     pub fn read_image_png(&mut self, max_bytes: u64) -> Result<FormatRead, ClipboardError> {
-        let image = match self.clipboard.get().image() {
-            Ok(image) => image,
-            Err(arboard::Error::ContentNotAvailable) => return Ok(FormatRead::NoContent),
-            Err(error) => {
-                return Err(ClipboardError::Platform {
-                    action: "clipboard-read-image",
-                    reason: error.to_string(),
-                });
+        let image = {
+            let _gate = pasteboard_gate()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if is_concealed_locked() {
+                return Ok(FormatRead::NoContent);
+            }
+            match self.clipboard.get().image() {
+                Ok(image) => image,
+                Err(arboard::Error::ContentNotAvailable) => return Ok(FormatRead::NoContent),
+                Err(error) => {
+                    return Err(ClipboardError::Platform {
+                        action: "clipboard-read-image",
+                        reason: error.to_string(),
+                    });
+                }
             }
         };
         let png = crate::png_codec::encode_rgba_to_png(
@@ -322,6 +355,9 @@ impl MacClipboard {
     /// # Errors
     /// [`ClipboardError::Platform`]：NSPasteboard 写入失败。
     pub fn write_html(&mut self, html: &str) -> Result<WrittenMark, ClipboardError> {
+        let _gate = pasteboard_gate()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // NSPasteboard 写入（changeCount 原生轮询同款线程语义：NSPasteboard 非
         // MainThreadOnly，任意线程合法）。autoreleasepool 包整段（ObjC 调用纪律）。
         let success = autoreleasepool(|_| {
@@ -341,7 +377,7 @@ impl MacClipboard {
                 reason: "NSPasteboard setString_forType(public.html) 返回 false".into(),
             });
         }
-        let change_count = ns_change_count();
+        let change_count = ns_change_count_locked();
         Ok(WrittenMark {
             fingerprint: fingerprint_content(&ClipboardContent {
                 html: Some(html.to_owned()),
@@ -356,13 +392,19 @@ impl MacClipboard {
     /// `stringForType(NSPasteboardTypeHTML)`）并按上限归一化。
     ///
     /// 本进程写入（[`MacClipboard::write_html`]）读到原样 fragment；空剪贴板 /
-    /// 无 HTML 内容 → [`FormatRead::NoContent`] 常态；超过 `max_bytes` →
-    /// [`FormatRead::Oversize`]（不截断不外发）。
+    /// 无 HTML 内容 / 密码管理器 Concealed 标记 → [`FormatRead::NoContent`] 常态；
+    /// 超过 `max_bytes` → [`FormatRead::Oversize`]（不截断不外发）。
     ///
     /// # Errors
     /// [`ClipboardError::Platform`]：读取真实失败（`ContentNotAvailable` 已归一化
     /// 为 [`FormatRead::NoContent`]）。
     pub fn read_html(&mut self, max_bytes: u64) -> Result<FormatRead, ClipboardError> {
+        let _gate = pasteboard_gate()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_concealed_locked() {
+            return Ok(FormatRead::NoContent);
+        }
         match self.clipboard.get().html() {
             Ok(html) => Ok(format_read_from(
                 Some(ClipFormatPayload::Html(html)),
@@ -487,10 +529,16 @@ impl MacClipboard {
                 let Ok(url) = object.downcast::<NSURL>() else {
                     continue; // 按类过滤后理论不可达；防御面跳过
                 };
+                if !url.isFileURL() {
+                    continue; // 过滤 http/https 等非本地文件 URL（防误判网页链接为文件）
+                }
                 let Some(path) = url.path() else {
                     continue; // 非 file 形态 URL（fileURLWithPath 构造恒有 path）
                 };
                 paths.push(PathBuf::from(path.to_string()));
+            }
+            if paths.is_empty() {
+                return Ok(None);
             }
             Ok(Some(paths))
         })

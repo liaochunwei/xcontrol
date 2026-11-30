@@ -75,6 +75,9 @@ impl FileTx {
                 current.transfer_id, current.entry, current.bytes_sent, current.size
             ));
         }
+        // 新条目流 seq 从 0 起算（与接收端 FileRx::begin_pull 约定一致）；清掉上一
+        // 已完成条目的残留 unacked，防止跨条目 seq 0..N 碰撞导致 FileAck 归还错位。
+        self.unacked.clear();
         self.stream = Some(EntryStream {
             transfer_id,
             entry,

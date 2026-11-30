@@ -503,12 +503,12 @@ pub fn portal_trigger_map(
 /// app 构建（打包面）首次把两者拉进同一依赖图而暴露。portal 调用面相应整体
 /// 切换 async-io 执行器（超时竞速 = [`race_timeout`]、多路事件选择 =
 /// `futures_util::select!`，均为 tokio 同款 API 的执行器无关对位替换）。
-pub(super) fn portal_block_on<F: Future>(fut: F) -> F::Output {
+fn portal_block_on<F: Future>(fut: F) -> F::Output {
     async_io::block_on(fut)
 }
 
 /// 超时竞速的"到点"标记（对位 tokio Elapsed；Zero-sized）。
-pub(super) mod race_timeout {
+mod race_timeout {
     /// 超时到点（仅作类型标记）。
     #[derive(Debug)]
     pub(super) struct Elapsed;
@@ -516,7 +516,7 @@ pub(super) mod race_timeout {
 
 /// portal 调用的超时竞速（tokio::time::timeout 的对位替换——授权对话框等待
 /// 上限，超时 = [`PortalInitError::Timeout`] 契约的执行器无关承载）。
-pub(super) async fn race_timeout<F: Future>(
+async fn race_timeout<F: Future>(
     timeout: Duration,
     fut: F,
 ) -> Result<F::Output, race_timeout::Elapsed> {

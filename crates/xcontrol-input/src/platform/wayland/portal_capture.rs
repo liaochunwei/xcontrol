@@ -6,8 +6,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use xcontrol_proto::input::{Axis, InputEvent, KeyState, Mods, MouseButton, ScreenEdge};
-use xcontrol_proto::xkey::XKey;
+use xcontrol_proto::input::{Axis, InputEvent, KeyState, Mods, ScreenEdge};
 
 use super::uinput::{evdev_to_mouse_button, evdev_to_xkey};
 use super::{PortalInitError, portal_block_on, race_timeout};

@@ -3,12 +3,12 @@
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use xcontrol_core::sink::{InputSink, SinkError};
-use xcontrol_proto::input::{Axis, InputEvent, KeyState, MouseButton, ScreenId};
+use xcontrol_proto::input::{Axis, InputEvent, KeyState, ScreenId};
 
 use super::uinput::{mouse_button_to_evdev, xkey_to_evdev};
 use super::{PortalInitError, portal_block_on, race_timeout};

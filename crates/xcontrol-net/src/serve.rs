@@ -853,9 +853,17 @@ mod tests {
     /// ——新连接将握手成功），退避期满后恢复。
     #[tokio::test]
     async fn server_rate_limit_accumulates_across_connections_per_ip() {
+        // 退避窗口取 400ms：覆盖 Windows VM 15.6ms 定时器粒度与并行测试 CPU 调度抖动，
+        // 避免第 5 次失败后尚未发起第 6 次连接时 50ms 窗口即已过期。
+        let server_throttle = ThrottleConfig {
+            max_failures: 5,
+            base_backoff: Duration::from_millis(400),
+            max_backoff: Duration::from_millis(800),
+            min_interval: Duration::from_millis(1),
+        };
         let opts = ServerOptions {
             bind: "127.0.0.1:0".parse().expect("常量地址"),
-            throttle: fast_throttle_config(),
+            throttle: server_throttle,
             allowlist: Vec::new(),
         };
         let mut server = must(
@@ -867,7 +875,7 @@ mod tests {
         // ① 5 条垃圾握手：真实 TCP + 48B 垃圾 msg1（帧封装合法、AEAD 必败）
         //    → responder 逐次 record_failure（键 = 来源 IP）。间隔 > min_interval，
         //    规避 Cooldown 干扰（每条连接都必须真实计入）。
-        for _ in 0..5_u32 {
+        for attempt in 0..5_u32 {
             let mut raw = tokio::net::TcpStream::connect(addr)
                 .await
                 .expect("垃圾连接");
@@ -886,7 +894,9 @@ mod tests {
                 matches!(response, Ok(0) | Err(_)),
                 "垃圾握手必须被断开（无 msg2 回包）：{response:?}"
             );
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            if attempt < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
 
         // ② 同 IP 新连接（新源端口）+ **正确**安全码：退避期内必须在握手前被
@@ -899,13 +909,13 @@ mod tests {
         );
         // 服务端无交付（连接未进握手即被断开）。
         let nothing =
-            tokio::time::timeout(Duration::from_millis(200), server.next_connection()).await;
+            tokio::time::timeout(Duration::from_millis(150), server.next_connection()).await;
         assert!(nothing.is_err(), "被服务端限速拒绝的连接不得交付");
 
-        // ③ 退避期满（fast 配置第 5 次失败 = base 50ms；取 200ms 裕量覆盖调度
-        //    抖动）→ 正确安全码恢复全链路：服务未被永久污染（窗口语义只在
+        // ③ 退避期满（第 5 次失败 = base 400ms；连同上方 150ms 等待，额外等 350ms
+        //    覆盖调度抖动）→ 正确安全码恢复全链路：服务未被永久污染（窗口语义只在
         //    退避窗内生效，docs/02 §3.2 指数退避有界）。
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
         let mut recovered = HandshakeThrottle::<SocketAddr>::with_config(fast_throttle_config());
         let client = must(
             "退避期满恢复握手",

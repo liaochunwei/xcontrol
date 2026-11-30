@@ -85,6 +85,8 @@ struct ActiveClip {
     received: Vec<u8>,
     /// 下一期望 seq（严格连续递增，u16 回绕；docs/02 §6.2「16bit seq 窗口去重」）。
     next_seq: u16,
+    /// 已接收分块数（首块前任何 seq != 0 一律判乱序违规，避免 0x8000+ 被误判重复）。
+    received_chunks: u64,
     /// 完成时限（announce 时刻 + [`CLIP_TIMEOUT_MS`]）。
     deadline_ms: u64,
 }
@@ -154,6 +156,7 @@ impl<C: Clock> ClipRx<C> {
             blake3: announce.blake3,
             received: Vec::with_capacity(cap),
             next_seq: 0,
+            received_chunks: 0,
             deadline_ms: self.clock.now_ms().saturating_add(CLIP_TIMEOUT_MS),
         });
         Vec::new()
@@ -170,6 +173,15 @@ impl<C: Clock> ClipRx<C> {
         };
         if chunk.clip_id != active.clip_id {
             return vec![violation("chunk.clip_id 与活动传输不匹配")];
+        }
+        if chunk.data.is_empty() {
+            return vec![violation("空 ClipChunk（零长度载荷非法）")];
+        }
+        if active.received_chunks == 0 && chunk.seq != 0 {
+            return vec![violation(&format!(
+                "seq 乱序：首块期望 0 收到 {}",
+                chunk.seq
+            ))];
         }
         // seq 判定（u16 回绕安全，docs/02 §6.2「seq 窗口去重（乱序=违规断开）」）：
         // ahead = seq - next_seq（wrapping）：
@@ -196,6 +208,7 @@ impl<C: Clock> ClipRx<C> {
         }
         active.received.extend_from_slice(&chunk.data);
         active.next_seq = active.next_seq.wrapping_add(1);
+        active.received_chunks = active.received_chunks.saturating_add(1);
         vec![ClipRxAction::SendAck { seq: chunk.seq }]
     }
 

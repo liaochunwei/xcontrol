@@ -135,12 +135,12 @@ pub async fn classify_incoming(
             Some(FirstFrame::ChannelBind(bind)) => {
                 if bind.session_id != control_session_id {
                     tracing::warn!(target: TARGET, peer = %peer,
-                        "剪贴板通道 ChannelBind 会话不匹配（断开该连接，docs/02 §4.4）");
+                        "clipboard channel bind session mismatch; closing");
                     transport.shutdown().await;
                     return IncomingClass::Rejected;
                 }
-                tracing::info!(target: TARGET, peer = %peer,
-                    "剪贴板通道接入（独立 TCP，ChannelBind 会话校验通过）");
+                tracing::debug!(target: TARGET, peer = %peer,
+                    "clipboard channel accepted");
                 let (stop_tx, stop_rx) = watch::channel(false);
                 let handle = tokio::spawn(run_clip_pump(
                     transport,
@@ -153,7 +153,7 @@ pub async fn classify_incoming(
             Some(FirstFrame::FileBind(bind)) => {
                 if bind.session_id != control_session_id {
                     tracing::warn!(target: TARGET, peer = %peer,
-                        "文件通道 FileBind 会话不匹配（断开该连接，docs/02 §4.6）");
+                        "file channel bind session mismatch; closing");
                     transport.shutdown().await;
                     return IncomingClass::Rejected;
                 }
@@ -164,20 +164,20 @@ pub async fn classify_incoming(
             Some(FirstFrame::ClipWithoutBind(kind_value)) => {
                 tracing::warn!(target: TARGET, peer = %peer,
                     kind = format!("0x{kind_value:02X}"),
-                    "剪贴板连接首帧非 ChannelBind（未绑定先传，违规断开，docs/02 §4.4）");
+                    "clipboard channel first frame is not ChannelBind; closing");
                 transport.shutdown().await;
                 IncomingClass::Rejected
             }
             Some(FirstFrame::NonClip(kind_value)) => {
                 tracing::warn!(target: TARGET, peer = %peer,
                     kind = format!("0x{kind_value:02X}"),
-                    "新连接首帧为非剪贴板帧（控制连接静默等 Hello——不应有首帧；断开）");
+                    "unexpected first frame on incoming connection; closing");
                 transport.shutdown().await;
                 IncomingClass::Rejected
             }
             None => {
                 tracing::warn!(target: TARGET, peer = %peer,
-                    "新连接首帧解析失败（违规断开）");
+                    "failed to parse first frame on incoming connection; closing");
                 transport.shutdown().await;
                 IncomingClass::Rejected
             }
@@ -190,7 +190,7 @@ pub async fn classify_incoming(
         })),
         Ok(Err(error)) => {
             tracing::debug!(target: TARGET, peer = %peer, %error,
-                "新连接首帧读取失败（断开）");
+                "failed to read first frame on incoming connection");
             transport.shutdown().await;
             IncomingClass::Rejected
         }
@@ -237,7 +237,7 @@ fn decode_clip_channel_frames(stream: &[u8]) -> Result<Vec<ClipMsg>, String> {
         if xcontrol_proto::frame::is_file_kind(frame.header.kind) {
             tracing::warn!(target: TARGET,
                 kind = format!("0x{:02X}", frame.header.kind),
-                "剪贴板通道出现文件域帧（剥出丢弃告警，docs/02 §4.6 域隔离）");
+                "dropping unexpected file-domain frame on clipboard channel");
             rest = &rest[total..];
             continue;
         }
@@ -281,7 +281,7 @@ pub(crate) async fn run_clip_pump(
     // 语义，docs/02 §4.1）。
     let mut clip_seq: u32 = 0;
     let peer = transport.peer();
-    tracing::info!(target: TARGET, %peer, "剪贴板通道就绪（独立 TCP，双向同步开始）");
+    tracing::info!(target: TARGET, %peer, "clipboard channel ready");
     loop {
         tokio::select! {
             // 停止信号（控制会话收尾 / host 换新通道；sender drop 同效）。
@@ -302,22 +302,22 @@ pub(crate) async fn run_clip_pump(
                             break;
                         }
                         if !out.is_empty()
-                            && send_clip_frames(&mut transport, out, &mut clip_seq)
+                            && send_clip_frames(&mut transport, out, &mut clip_seq, &mut stop)
                                 .await
                                 .is_err()
                         {
-                            break; // 发送失败 = 通道不可用（send_clip_frames 已告警）
+                            break; // 发送失败或收到停止信号
                         }
                     }
                     Err(reason) => {
                         tracing::warn!(target: TARGET, reason, %peer,
-                            "剪贴板通道帧违规（断开通道，3s 后重连）");
+                            "clipboard channel frame violation; disconnecting");
                         break;
                     }
                 },
                 Err(error) => {
-                    tracing::info!(target: TARGET, %error, %peer,
-                        "剪贴板通道收帧失败（通道断开，待独立重连）");
+                    tracing::debug!(target: TARGET, %error, %peer,
+                        "clipboard channel read ended");
                     break;
                 }
             },
@@ -331,7 +331,7 @@ pub(crate) async fn run_clip_pump(
                 }
                 clip_rt.poll_local_changes(&mut out, Instant::now());
                 if !out.is_empty()
-                    && send_clip_frames(&mut transport, out, &mut clip_seq)
+                    && send_clip_frames(&mut transport, out, &mut clip_seq, &mut stop)
                         .await
                         .is_err()
                 {
@@ -342,7 +342,7 @@ pub(crate) async fn run_clip_pump(
     }
     clip_rt.reset_outbound();
     transport.shutdown().await;
-    tracing::info!(target: TARGET, %peer, "剪贴板通道关闭（重连由调用方按 3s 退避承接）");
+    tracing::debug!(target: TARGET, %peer, "clipboard channel closed");
 }
 
 /// 剪贴板帧编码 + 逐帧独立发送（每帧一个 Noise 报文——11-20 帧粘包修复的
@@ -355,24 +355,32 @@ async fn send_clip_frames(
     transport: &mut TcpTransport,
     msgs: Vec<ClipMsg>,
     clip_seq: &mut u32,
+    stop: &mut watch::Receiver<bool>,
 ) -> Result<(), NetError> {
     let mut chunk_count = 0usize;
+    let mut single = Vec::new();
     for msg in msgs {
+        if *stop.borrow() {
+            return Err(NetError::Closed);
+        }
         let kind = msg.as_message().kind();
-        let mut single = Vec::new();
+        single.clear();
         if let Err(error) = msg.as_message().encode_frame_into(*clip_seq, &mut single) {
-            tracing::warn!(target: TARGET, kind, %error, "剪贴板出站帧编码失败（丢弃）");
+            tracing::warn!(target: TARGET, kind, %error, "failed to encode outbound clipboard frame");
             continue;
         }
-        tracing::debug!(target: TARGET, kind, len = single.len(), "剪贴板出站帧");
+        tracing::debug!(target: TARGET, kind, len = single.len(), "outbound clipboard frame");
         *clip_seq = clip_seq.wrapping_add(1);
         if let Err(error) = transport.send(&single).await {
-            tracing::warn!(target: TARGET, %error, "剪贴板帧发送失败（通道断开）");
+            tracing::warn!(target: TARGET, %error, "failed to send clipboard frame");
             return Err(error);
         }
         chunk_count += 1;
         if chunk_count.is_multiple_of(4) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                _ = stop.changed() => return Err(NetError::Closed),
+            }
         }
     }
     Ok(())
@@ -400,8 +408,8 @@ pub async fn client_clip_channel_loop(
         return;
     }
     if max_bytes == 0 {
-        tracing::info!(target: TARGET,
-            "剪贴板同步已禁用（max_bytes=0，FR-4.5）：不建立剪贴板通道");
+        tracing::debug!(target: TARGET,
+            "clipboard sync disabled (max_bytes=0)");
         let _ = stop.changed().await;
         return;
     }
@@ -418,12 +426,12 @@ pub async fn client_clip_channel_loop(
                 if *stop.borrow_and_update() {
                     break;
                 }
-                tracing::info!(target: TARGET, addr = %addr,
-                    "剪贴板通道断开：3s 后独立重连（控制会话不受影响）");
+                tracing::debug!(target: TARGET, addr = %addr,
+                    "clipboard channel disconnected; retrying in 3s");
             }
             Err(error) => {
                 tracing::warn!(target: TARGET, addr = %addr, %error,
-                    "剪贴板通道拨号失败（3s 后重试）");
+                    "clipboard channel dial failed; retrying in 3s");
             }
         }
         tokio::select! {
@@ -431,8 +439,8 @@ pub async fn client_clip_channel_loop(
             _ = stop.changed() => break,
         }
     }
-    tracing::info!(target: TARGET, addr = %addr,
-        "剪贴板通道循环退出（控制会话收尾）");
+    tracing::debug!(target: TARGET, addr = %addr,
+        "clipboard channel loop exited");
 }
 
 /// 单次剪贴板通道拨号：TCP + **独立** Noise 握手（docs/02 §0：两条连接分别

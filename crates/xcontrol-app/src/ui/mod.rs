@@ -52,6 +52,7 @@ pub mod about;
 pub mod clipboard;
 pub mod general;
 pub mod hotkeys;
+mod kit;
 pub mod layout;
 pub mod log;
 pub mod mapping;
@@ -62,8 +63,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Application, AsyncApp, Bounds, Context, FontWeight, Global, QuitMode, Render,
@@ -91,8 +93,8 @@ pub struct WindowParams {
     pub auto_quit: Option<Duration>,
     /// 托盘动作/设置页的命令入口（docs/06 §6：一切变更走命令）。
     pub core: CoreHandle,
-    /// 启动时加载的配置（设置页编辑基线；向导完成后被新配置覆盖）。
-    pub config: Config,
+    /// 共享配置单元（设置页编辑基线；每次重新打开设置窗口均读取最新配置快照）。
+    pub config: crate::state::SharedConfig,
     /// 配置文件路径（`None` = 默认路径不可得——设置改动仅下发命令不落盘并提示）。
     pub config_path: Option<std::path::PathBuf>,
     /// 首次运行向导（FR-6.3：无配置 + 无模式参数启动 → 主窗首屏为向导）。
@@ -153,17 +155,34 @@ impl Page {
         }
     }
 
-    /// 角色可见性（docs/06 §4 信息架构的角色归属；11-21 实测反馈裁定——
-    /// 设置页不放角色切换控件，页面集合按快照角色过滤）：
-    ///
-    /// - 主控（Host）：屏幕布局、全局热键（布局下发/热键切换是主控语义）；
-    /// - 工作机（Client）：按键映射（映射引擎在工作机侧生效，docs/03 §4）；
-    /// - 状态/剪贴板/通用/日志/关于：双角色共有。
+    /// 侧栏图标（来自 gpui-kit 内置 Lucide 资产包）。
+    const fn icon(self) -> IconName {
+        match self {
+            Self::Status => IconName::Network,
+            Self::Layout => IconName::LayoutDashboard,
+            Self::Mapping => IconName::Replace,
+            Self::Hotkeys => IconName::Settings2,
+            Self::Clipboard => IconName::Copy,
+            Self::General => IconName::Settings,
+            Self::Log => IconName::SquareTerminal,
+            Self::About => IconName::Info,
+        }
+    }
+
+    /// 角色可见性：
+    /// - 主控（Host）：屏幕布局；
+    /// - 工作机（Client）：按键映射；
+    /// - 状态/全局热键（工作机含接收文件与暂停热键）/剪贴板/通用/日志/关于：双角色共有。
     fn visible_for(self, role: Role) -> bool {
         match self {
-            Self::Layout | Self::Hotkeys => role == Role::Host,
+            Self::Layout => role == Role::Host,
             Self::Mapping => role == Role::Client,
-            Self::Status | Self::Clipboard | Self::General | Self::Log | Self::About => true,
+            Self::Status
+            | Self::Hotkeys
+            | Self::Clipboard
+            | Self::General
+            | Self::Log
+            | Self::About => true,
         }
     }
 
@@ -216,6 +235,8 @@ pub(crate) struct SettingsView {
     pub(crate) config_path: Option<std::path::PathBuf>,
     /// 开机自启后端（feature 门控；`None` = 无平台后端，开关禁用并提示）。
     pub(crate) autostart: Option<Arc<dyn Autostart>>,
+    /// 开机自启状态缓存（仅构造与切换时查询 OS，避免每帧渲染磁盘/注册表 I/O）。
+    pub(crate) autostart_enabled: bool,
     /// 数据目录（关于页路径展示 / 向导与安全码落盘用）。
     pub(crate) data_dir: Option<std::path::PathBuf>,
     /// 运行时等待相（FR-6.3 向导流）：向导完成只发 RuntimeConfigUpdate。
@@ -224,11 +245,18 @@ pub(crate) struct SettingsView {
     // —— 投影快照 ——
     /// 连接状态快照（200ms 刷新）。
     pub(crate) state: AppState,
-    /// 日志行快照（200ms 刷新）。
+    /// 上次拉取的 StateBus 版本号（无变更跳过克隆与 notify）。
+    last_state_version: u64,
+    /// 日志行快照（仅在日志页可见且版本号变化时刷新）。
     pub(crate) log_lines: Vec<String>,
-    /// 日志页滚动句柄（滚动容器 + 自动跟随底部——11-21 反馈 2；随窗口生命
-    /// 周期，页面切换不重置滚动位置）。
+    /// 上次拉取的 LogBuffer 版本号。
+    last_log_version: u64,
+    /// 日志页滚动句柄（滚动容器 + 自动跟随底部；随窗口生命周期）。
     pub(crate) log_scroll: gpui_kit::ScrollHandle,
+    /// 日志页级别筛选状态（All / Warn+ / Error）。
+    pub(crate) log_filter: log::LogFilter,
+    /// 常规设置页内容区滚动句柄（防止高内容页面在窗口中被裁切）。
+    pub(crate) page_scroll: gpui_kit::ScrollHandle,
 
     // —— 配置编辑副本（UI 工作基线；commit 后与磁盘/运行时一致）——
     /// 配置编辑副本。
@@ -272,6 +300,11 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_state = bus.current();
+        let last_state_version = bus.version();
+        let initial_logs = logs.snapshot();
+        let last_log_version = logs.version();
+        let autostart = xcontrol_tray::platform_autostart();
+        let autostart_enabled = autostart.as_ref().is_some_and(|b| b.is_enabled());
         let mut view = Self {
             mapping: mapping::MappingPage::new(&config, window, cx),
             layout: layout::LayoutPage::new(&config, window, cx),
@@ -282,12 +315,17 @@ impl SettingsView {
             logs,
             core,
             config_path,
-            autostart: xcontrol_tray::platform_autostart(),
+            autostart,
+            autostart_enabled,
             data_dir: data_dir.or_else(xcontrol_config::default_data_dir),
             runtime_pending,
             state: initial_state,
-            log_lines: Vec::new(),
+            last_state_version,
+            log_lines: initial_logs,
+            last_log_version,
             log_scroll: gpui_kit::ScrollHandle::new(),
+            log_filter: log::LogFilter::All,
+            page_scroll: gpui_kit::ScrollHandle::new(),
             // bus.current() 在 bus 移入结构体前调用（上方字段序）——此处直接
             // 从结构体克隆快照不可行，改在构造后由 start_refresh 首拍补齐；
             config,
@@ -310,15 +348,28 @@ impl SettingsView {
         view
     }
 
-    /// 200ms 刷新循环（docs/06 §6 节流投影）：拉取最新快照与日志行 → notify
-    /// 重绘；实体释放（窗口关闭）后 WeakEntity::update 报错，循环自然退出。
+    /// 200ms 刷新循环（docs/06 §6 节流投影）：按版本号增量拉取快照，仅在状态变化、
+    /// 日志页有新行或提示条过期时调用 `cx.notify()`，避免空闲窗口 5Hz 无效重绘与 500 行克隆。
     fn start_refresh(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |view, cx| {
             loop {
                 cx.background_executor().timer(SNAPSHOT_PERIOD).await;
                 let alive = view.update(cx, |view, cx| {
-                    view.state = view.bus.current();
-                    view.log_lines = view.logs.snapshot();
+                    let mut changed = false;
+                    let state_ver = view.bus.version();
+                    if state_ver != view.last_state_version {
+                        view.state = view.bus.current();
+                        view.last_state_version = state_ver;
+                        changed = true;
+                    }
+                    if view.page == Page::Log {
+                        let log_ver = view.logs.version();
+                        if log_ver != view.last_log_version {
+                            view.log_lines = view.logs.snapshot();
+                            view.last_log_version = log_ver;
+                            changed = true;
+                        }
+                    }
                     // 提示条 6s 自动消退（就地提示不常驻遮挡）。
                     if view
                         .notice
@@ -326,11 +377,14 @@ impl SettingsView {
                         .is_some_and(|notice| notice.at.elapsed() > Duration::from_secs(6))
                     {
                         view.notice = None;
+                        changed = true;
                     }
-                    cx.notify();
+                    if changed {
+                        cx.notify();
+                    }
                 });
                 if alive.is_err() {
-                    tracing::debug!(target: "app::ui", "根视图已释放，刷新循环退出");
+                    tracing::debug!(target: "app::ui", "settings view dropped; stopping refresh loop");
                     return;
                 }
             }
@@ -363,7 +417,7 @@ impl SettingsView {
         &mut self,
         label: &str,
         mutate: impl FnOnce(&mut Config) -> Result<(), String>,
-    ) {
+    ) -> bool {
         let mut next = self.config.clone();
         if let Err(error) = mutate(&mut next) {
             tracing::warn!(target: "app::settings", label, "{error}");
@@ -371,20 +425,24 @@ impl SettingsView {
                 xcontrol_i18n::trf("notice.not_saved", &[("label", label), ("error", &error)]),
                 true,
             );
-            return;
+            return false;
         }
         match &self.config_path {
             Some(path) => match xcontrol_config::save(&next, path) {
                 Ok(()) => {
-                    tracing::info!(target: "app::settings", label, path = %path.display(),
-                        "配置改动已落盘并下发运行时（docs/06 §4.1 生效时点表）");
+                    tracing::info!(
+                        target: "app::settings",
+                        label,
+                        path = %path.display(),
+                        "config saved and dispatched"
+                    );
                     self.notify_text(
                         xcontrol_i18n::trf("notice.saved", &[("label", label)]),
                         false,
                     );
                 }
                 Err(error) => {
-                    tracing::warn!(target: "app::settings", label, %error, "配置落盘失败");
+                    tracing::warn!(target: "app::settings", label, %error, "failed to save config");
                     self.notify_text(
                         xcontrol_i18n::trf(
                             "notice.save_failed",
@@ -392,12 +450,15 @@ impl SettingsView {
                         ),
                         true,
                     );
-                    return;
+                    return false;
                 }
             },
             None => {
-                tracing::warn!(target: "app::settings", label,
-                    "配置路径不可得：改动仅下发运行时（不落盘，重启后丢失）");
+                tracing::warn!(
+                    target: "app::settings",
+                    label,
+                    "config path unavailable; dispatched to runtime without saving"
+                );
                 self.notify_text(
                     xcontrol_i18n::trf("notice.dispatched_no_path", &[("label", label)]),
                     true,
@@ -407,6 +468,7 @@ impl SettingsView {
         self.core
             .send(CoreCommand::RuntimeConfigUpdate(Box::new(next.clone())));
         self.config = next;
+        true
     }
 
     /// 确认模态出栈执行（确认按钮回调）。
@@ -452,8 +514,10 @@ impl SettingsView {
                 if keychain.is_available() {
                     xcontrol_config::SecretRef::Keychain { name }
                 } else {
-                    tracing::warn!(target: "app::settings",
-                        "钥匙串不可用（docs/07 §3.3）：本次写入回退 file 0600（引用随本次提交切换）");
+                    tracing::warn!(
+                        target: "app::settings",
+                        "keychain unavailable; falling back to 0600 file store"
+                    );
                     file_ref_default()
                 }
             }
@@ -465,27 +529,34 @@ impl SettingsView {
         let old_code = store.retrieve().ok();
         // ② 新码入 store。
         if let Err(error) = store.store(code) {
-            tracing::warn!(target: "app::settings", %error, "安全码写入失败");
+            tracing::warn!(target: "app::settings", %error, "failed to store security code");
             self.notify_text(
                 xcontrol_i18n::trf("common.code_write_failed", &[("error", &error.to_string())]),
                 true,
             );
             return;
         }
-        // ③ config 落盘 + 下发（成功判定：工作副本引用已更新——commit_config
-        // 在落盘失败时不更新副本）。
+        // ③ config 落盘 + 下发（直接以 commit_config 返回值判定，原地换码时
+        // security_code_ref 字符串相同也能正确识别保存失败并回滚）。
         let new_ref_value = target_ref.to_config_value();
-        self.commit_config(xcontrol_i18n::tr("label.code"), |config| {
+        let committed = self.commit_config(xcontrol_i18n::tr("label.code"), |config| {
             config.security_code_ref = new_ref_value;
             Ok(())
         });
-        if self.config.security_code_ref == target_ref.to_config_value() {
-            tracing::info!(target: "app::settings", ref = %target_ref.to_config_value(),
-                "安全码已写入存储后端，config 引用更新（换码协议：全部会话断开重握手，docs/07 §3.3）");
+        if committed {
+            // 显式通知运行时原地安全码轮换（即使 security_code_ref 未变也强制重派生 PSK）。
+            self.core.send(CoreCommand::SecurityCodeRotated);
+            tracing::info!(
+                target: "app::settings",
+                ref = %target_ref.to_config_value(),
+                "security code updated; reconnecting sessions"
+            );
         } else {
             // ④ config 落盘失败 → 回滚 store（旧码写回 / 无旧码则删除新条目）。
-            tracing::warn!(target: "app::settings",
-                "config 落盘失败（docs/07 §3.3 双故障收口）：回滚存储后端到旧码状态");
+            tracing::warn!(
+                target: "app::settings",
+                "config save failed; rolling back security code store"
+            );
             let rollback = match &old_code {
                 Some(old) => store.store(old),
                 None => store.delete(),
@@ -531,60 +602,182 @@ impl Render for SettingsView {
         if !self.page.visible_for(role) {
             self.page = Page::Status;
         }
-        // 左侧导航（gpui-kit Sidebar/SidebarMenu）。
+        // 左侧导航：品牌头（实时连接状态灯 + 角色胶囊）+ 图标菜单 + 版本页脚。
+        let (dot_color, conn_text) = match self.state.conn {
+            crate::state::ConnState::Running { paused: false } => (
+                theme.success,
+                self.state
+                    .peer_name
+                    .clone()
+                    .unwrap_or_else(|| self.state.conn.label()),
+            ),
+            crate::state::ConnState::Running { paused: true } => {
+                (theme.warning, self.state.conn.label())
+            }
+            crate::state::ConnState::Connecting | crate::state::ConnState::Handshaking => {
+                (theme.info, self.state.conn.label())
+            }
+            crate::state::ConnState::Idle | crate::state::ConnState::Disconnected { .. } => {
+                (theme.muted_foreground, self.state.conn.label())
+            }
+        };
+        let role_badge_text = match role {
+            Role::Host => xcontrol_i18n::tr("role.host"),
+            Role::Client => xcontrol_i18n::tr("role.client"),
+        };
+        let sidebar_header = v_flex()
+            .w_full()
+            .px_3()
+            .pt_3()
+            .pb_2()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .child("XControl")
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.sidebar_foreground),
+                    )
+                    .child(kit::badge(
+                        role_badge_text,
+                        theme.sidebar_accent,
+                        theme.sidebar_accent_foreground,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .py(px(5.))
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(7.))
+                    .bg(theme.sidebar_accent.opacity(0.65))
+                    .child(kit::status_dot(dot_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(theme.muted_foreground)
+                            .child(SharedString::from(conn_text)),
+                    ),
+            );
+
         let mut menu = SidebarMenu::new();
         for page in Page::visible_pages(role) {
             menu = menu.child(
                 SidebarMenuItem::new(page.title())
+                    .icon(page.icon())
                     .accessibility_label(page.title())
                     .active(self.page == page)
                     .on_click(cx.listener(move |view: &mut Self, _ev, _window, cx| {
-                        tracing::info!(target: "app::ui", page = page.title(), "切换设置页");
+                        tracing::debug!(target: "app::ui", page = page.title(), "switch settings page");
                         view.page = page;
+                        if page == Page::Log {
+                            let ver = view.logs.version();
+                            if ver != view.last_log_version {
+                                view.log_lines = view.logs.snapshot();
+                                view.last_log_version = ver;
+                            }
+                        }
                         cx.notify();
                     })),
             );
         }
-        let sidebar = Sidebar::new("settings-nav").child(menu);
+        let sidebar_footer = h_flex()
+            .w_full()
+            .px_3()
+            .py_2()
+            .items_center()
+            .justify_between()
+            .text_size(px(11.))
+            .text_color(theme.muted_foreground)
+            .child(SharedString::from(format!(
+                "v{}",
+                env!("CARGO_PKG_VERSION")
+            )))
+            .child(SharedString::from(format!(
+                "XCP {}.{}",
+                xcontrol_proto::PROTO_MAJOR,
+                xcontrol_proto::PROTO_MINOR
+            )));
 
-        // 右侧内容：页面 + 提示条 + 确认模态。
-        let content = match self.page {
-            Page::Status => status::render(self, window, cx).into_any_element(),
-            Page::Layout => layout::render(self, window, cx).into_any_element(),
-            Page::Mapping => mapping::render(self, window, cx).into_any_element(),
-            Page::Hotkeys => hotkeys::render(self, window, cx).into_any_element(),
-            Page::Clipboard => clipboard::render(self, window, cx).into_any_element(),
-            Page::General => general::render(self, window, cx).into_any_element(),
-            Page::Log => log::render(&self.log_lines, &self.log_scroll).into_any_element(),
-            Page::About => about::render(self, cx).into_any_element(),
+        let sidebar = Sidebar::new("settings-nav")
+            .w(px(210.))
+            .collapsible(false)
+            .header(sidebar_header)
+            .footer(sidebar_footer)
+            .child(menu);
+
+        // 右侧主内容区：常规页带垂直滚动容器与阅读宽度上限，日志页全高填充。
+        let content_area: gpui_kit::AnyElement = if self.page == Page::Log {
+            log::render(self, cx).into_any_element()
+        } else {
+            let page_body = match self.page {
+                Page::Status => status::render(self, window, cx).into_any_element(),
+                Page::Layout => layout::render(self, window, cx).into_any_element(),
+                Page::Mapping => mapping::render(self, window, cx).into_any_element(),
+                Page::Hotkeys => hotkeys::render(self, window, cx).into_any_element(),
+                Page::Clipboard => clipboard::render(self, window, cx).into_any_element(),
+                Page::General => general::render(self, window, cx).into_any_element(),
+                Page::About => about::render(self, cx).into_any_element(),
+                Page::Log => unreachable!(),
+            };
+            let inner = div()
+                .id("settings-page-content")
+                .flex_none()
+                .w_full()
+                .max_w(px(680.))
+                .pb_4()
+                .child(page_body);
+            let scroll_area = div()
+                .id("settings-page-scroll-area")
+                .size_full()
+                .flex()
+                .flex_col()
+                .track_scroll(&self.page_scroll)
+                .overflow_y_scroll()
+                .child(inner);
+            div()
+                .id("settings-page-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_hidden()
+                .relative()
+                .flex()
+                .flex_col()
+                .child(scroll_area)
+                .vertical_scrollbar(&self.page_scroll)
+                .into_any_element()
         };
 
         let mut body = v_flex()
             .flex_1()
             .h_full()
-            .gap_2()
-            .p_4()
+            .min_w(px(0.))
+            .gap_3()
+            .px_6()
+            .py_5()
             .overflow_hidden()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(content);
+            .child(content_area);
         if let Some(notice) = &self.notice {
-            let color = if notice.is_error {
-                theme.danger
-            } else {
-                theme.muted_foreground
-            };
-            body = body.child(
-                div()
-                    .id("notice-bar")
-                    .child(SharedString::from(notice.text.clone()))
-                    .text_size(px(12.))
-                    .text_color(color),
-            );
+            body = body.child(kit::toast_banner(
+                notice.text.clone(),
+                notice.is_error,
+                &theme,
+            ));
         }
 
         let mut layout = h_flex().size_full().child(sidebar).child(body);
-        // 破坏性确认模态（docs/06 §4；自绘 overlay——组件裁定见模块文档）。
         if self.confirm.is_some() {
             layout = layout.child(self.render_confirm_modal(cx));
         }
@@ -614,29 +807,39 @@ impl SettingsView {
             .id("confirm-modal")
             .absolute()
             .inset_0()
-            .bg(theme.background.opacity(0.55))
+            .bg(theme.background.opacity(0.62))
             .flex()
             .justify_center()
             .items_center()
             .child(
                 v_flex()
-                    .w(px(400.))
-                    .p_4()
-                    .gap_3()
-                    .rounded(px(8.))
+                    .w(px(420.))
+                    .p_5()
+                    .gap_4()
+                    .rounded(px(12.))
                     .border_1()
                     .border_color(theme.border)
-                    .bg(theme.background)
+                    .bg(theme.popover)
                     .child(
-                        div()
-                            .child(SharedString::from(title.to_owned()))
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::MEDIUM),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(px(16.))
+                                    .text_color(theme.warning),
+                            )
+                            .child(
+                                div()
+                                    .child(SharedString::from(title.to_owned()))
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            ),
                     )
                     .child(
                         div()
                             .child(SharedString::from(description))
-                            .text_size(px(12.))
+                            .text_size(px(12.5))
                             .text_color(theme.muted_foreground),
                     )
                     .child(
@@ -646,9 +849,9 @@ impl SettingsView {
                             .child(
                                 Button::new("confirm-cancel")
                                     .label(xcontrol_i18n::tr("common.cancel"))
-                                    .on_click(cx.listener(|_view: &mut Self, _ev, _window, cx| {
-                                        tracing::info!(target: "app::ui", "破坏性操作已取消");
-                                        _view.confirm = None;
+                                    .on_click(cx.listener(|view: &mut Self, _ev, _window, cx| {
+                                        tracing::debug!(target: "app::ui", "confirm modal canceled");
+                                        view.confirm = None;
                                         cx.notify();
                                     })),
                             )
@@ -742,18 +945,18 @@ pub(crate) fn open_main_with_bus(
                 .iter()
                 .any(|w| w.window_id() == handle.window_id())
             {
-                tracing::info!(target: "app::ui", "设置窗口已存在，置前激活（app 级激活已先行）");
+                tracing::debug!(target: "app::ui", "settings window activated");
                 return Ok(());
             }
-            tracing::info!(target: "app::ui", "句柄指向已关闭窗口，清缓存重建");
+            tracing::debug!(target: "app::ui", "stale settings window handle cleared");
             cx.remove_global::<MainWindowHandle>();
         } else {
-            tracing::info!(target: "app::ui", "窗口句柄更新失败，清缓存重建");
+            tracing::debug!(target: "app::ui", "settings window handle update failed; recreating");
             cx.remove_global::<MainWindowHandle>();
         }
     }
 
-    let bounds = Bounds::centered(None, size(px(760.), px(620.)), cx);
+    let bounds = Bounds::centered(None, size(px(840.), px(640.)), cx);
     // 向导新鲜度（11-18-m4-ui check 修复）：重建窗口仅在向导流仍未终结且
     // config 未落盘时复现向导（向导完成 = `WizardFlowDone(Completed)`，跳过 =
     // `WizardFlowDone(Skipped)`——两处终结点见 wizard.rs）。
@@ -778,7 +981,11 @@ pub(crate) fn open_main_with_bus(
     let bus = Arc::clone(bus);
     let logs = logs.clone();
     let core = params.core.clone();
-    let config = params.config.clone();
+    let config = params
+        .config
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let config_path = params.config_path.clone();
     let (handle, _view) = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| {
@@ -810,12 +1017,16 @@ pub(crate) fn open_main_with_bus(
             if cx.try_global::<MainWindowHandle>().is_some() {
                 cx.remove_global::<MainWindowHandle>();
             }
-            tracing::info!(target: "app::ui", "设置窗口已关闭（句柄缓存清除）");
+            tracing::debug!(target: "app::ui", "settings window closed");
         }
     })
     .detach();
-    tracing::info!(target: "app::ui",
-        wizard, "设置窗口已打开（{}）", if wizard { "首次运行向导" } else { "设置" });
+    tracing::debug!(
+        target: "app::ui",
+        wizard,
+        "settings window opened ({})",
+        if wizard { "wizard" } else { "settings" }
+    );
     Ok(())
 }
 
@@ -860,7 +1071,7 @@ pub fn run_window(bus: Arc<StateBus>, logs: LogBuffer, params: WindowParams) {
         let logs = logs.clone();
         let params = params.clone();
         app.on_reopen(move |cx: &mut App| {
-            tracing::info!(target: "app::ui", "on_reopen 触发：Dock reopen → 展示设置窗口");
+            tracing::debug!(target: "app::ui", "macOS Dock reopen triggered");
             open_main_or_quit(cx, Arc::clone(&bus), logs.clone(), params.clone());
         });
     }
@@ -875,8 +1086,7 @@ pub fn run_window(bus: Arc<StateBus>, logs: LogBuffer, params: WindowParams) {
         if params.open_at_start {
             open_main_or_quit(cx, Arc::clone(&bus), logs.clone(), params.clone());
         } else {
-            tracing::info!(target: "app::ui",
-                "设置窗口不自动弹出（docs/06 §2）：托盘「打开设置…」/Dock reopen 唤起");
+            tracing::debug!(target: "app::ui", "started in background without opening settings window");
         }
 
         // 托盘装配（FR-6.1）：图标 + 固定顺序菜单 + action → CoreHandle；失败
@@ -888,7 +1098,7 @@ pub fn run_window(bus: Arc<StateBus>, logs: LogBuffer, params: WindowParams) {
             let bg = cx.background_executor().clone();
             cx.spawn(async move |cx: &mut AsyncApp| {
                 bg.timer(limit).await;
-                tracing::info!(target: "app::ui", "auto-quit 到点，进程退出");
+                tracing::info!(target: "app::ui", "auto-quit timer elapsed; exiting");
                 cx.update(|cx| cx.quit());
             })
             .detach();
@@ -902,11 +1112,15 @@ pub fn run_window(bus: Arc<StateBus>, logs: LogBuffer, params: WindowParams) {
 pub fn run_headless(auto_quit: Duration) {
     let app: Application = gpui_kit::platform::headless();
     app.run(move |cx: &mut App| {
-        tracing::info!(target: "app::ui", "headless 回路启动（{}ms 后退出）", auto_quit.as_millis());
+        tracing::debug!(
+            target: "app::ui",
+            timeout_ms = auto_quit.as_millis() as u64,
+            "headless UI loop started"
+        );
         let bg = cx.background_executor().clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             bg.timer(auto_quit).await;
-            tracing::info!(target: "app::ui", "headless auto-quit 到点，进程退出");
+            tracing::info!(target: "app::ui", "headless UI auto-quit elapsed; exiting");
             cx.update(|cx| cx.quit());
         })
         .detach();
@@ -950,7 +1164,7 @@ mod tests {
             title: title_host(),
             auto_quit: Some(Duration::from_millis(100)),
             core: CoreHandle::new(tx),
-            config: Config::default(),
+            config: Arc::new(std::sync::Mutex::new(Config::default())),
             config_path: None,
             wizard: false,
             open_at_start: false,
@@ -1015,16 +1229,21 @@ mod tests {
             [
                 "运行状态",
                 "按键映射",
+                "全局热键",
                 "剪贴板同步",
                 "通用设置",
                 "运行日志",
                 "关于"
             ],
-            "工作机可见页（无屏幕布局/全局热键）"
+            "工作机可见页（无屏幕布局，开放全局热键用于接收文件与暂停）"
         );
         assert!(
-            !Page::Layout.visible_for(Role::Client) && !Page::Hotkeys.visible_for(Role::Client),
-            "工作机不见主控专属页"
+            !Page::Layout.visible_for(Role::Client),
+            "工作机不见屏幕布局页"
+        );
+        assert!(
+            Page::Hotkeys.visible_for(Role::Client),
+            "工作机可见全局热键页"
         );
         assert!(!Page::Mapping.visible_for(Role::Host), "主控不见映射页");
     }

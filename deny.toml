@@ -27,7 +27,7 @@ allow = [
 
 [advisories]
 version = 2
-yanked = "warn"
+yanked = "deny"
 # unmaintained ≠ 漏洞（2026-11-25 治理裁定）：gpui / zbus 传递树里一批 crate
 # （chrono / instant / ttf-parser / rustybuzz / zbus_names / zvariant 系）被
 # RustSec 标记不再维护，版本收口不在本仓库依赖面内（上游 gpui/zbus 发版才能
@@ -36,6 +36,13 @@ yanked = "warn"
 # 全是 unmaintained，0 条 vulnerability；CI 首跑时 DB 快照较旧只报 url 一条）。
 # 真实漏洞（vulnerability）保持 fail-closed。
 unmaintained = "none"
+ignore = [
+  # snow 0.10.0 约束 curve25519-dalek ^4.1.3（上游尚未发版越过 5.0.0 补丁）。
+  # RUSTSEC-2026-0620 公告确认：4.0.0-4.1.3 仅在 nightly 编译且启用 AVX-512
+  # 后端执行 Edwards/Ristretto 标量乘时受影响；本仓库生产/CI 固定 stable 1.99，
+  # 且 snow 仅使用 X25519 x-only 乘法（公告明确标注不受影响）。上游 snow 升级后移除。
+  { id = "RUSTSEC-2026-0620", reason = "snow 0.10.0 pins curve25519-dalek ^4.1.3 and only uses unaffected X25519 x-only multiplication on pinned stable rustc 1.99" },
+]
 
 [bans]
 multiple-versions = "warn"
@@ -45,7 +52,7 @@ skip = []
 skip-tree = []
 
 [sources]
-unknown-registry = "warn"
-unknown-git = "warn"
+unknown-registry = "deny"
+unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []

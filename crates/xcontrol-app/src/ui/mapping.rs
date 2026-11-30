@@ -35,7 +35,7 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, IndexPath, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Entity, FontWeight, SharedString, Window, div, px};
+use gpui_kit::{Context, Entity, SharedString, Window, div, px};
 use xcontrol_config::{Config, KeymapRule, RuleAction, RuleTrigger, parse_key_name};
 use xcontrol_core::mapping::{PresetRule, preset_rules};
 use xcontrol_proto::xkey::{
@@ -43,7 +43,7 @@ use xcontrol_proto::xkey::{
     KEY_RIGHT_META, KEY_RIGHT_SHIFT, XKey,
 };
 
-use super::SettingsView;
+use super::{SettingsView, kit};
 
 /// 功能键组（左右手成对的修饰键；docs/03 §2 语义键名，不分左右的 UI 简化）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,7 +212,7 @@ pub(super) fn subscribe(page: &MappingPage, cx: &mut Context<SettingsView>) {
         let SelectEvent::Confirm(Some(preset)) = event else {
             return;
         };
-        tracing::info!(target: "app::settings", preset, "映射预设变更（即时生效，docs/06 §4.1）");
+        tracing::debug!(target: "app::settings", preset, "mapping preset changed");
         let preset = preset.clone();
         view.commit_config(xcontrol_i18n::tr("label.mapping_preset"), |config| {
             config.keymap.preset = preset;
@@ -230,8 +230,8 @@ pub(super) fn subscribe(page: &MappingPage, cx: &mut Context<SettingsView>) {
             match event {
                 SelectEvent::Confirm(_) => {}
             }
-            tracing::info!(target: "app::settings", row = index,
-                "功能键映射变更（预设切 none + 修饰键规则重建，即时生效）");
+            tracing::debug!(target: "app::settings", row = index,
+                "functional key mapping changed");
             commit_func_selection(view, cx);
             cx.notify();
         })
@@ -254,10 +254,10 @@ fn read_func_selection(page: &MappingPage, cx: &gpui_kit::App) -> [Option<FuncKe
             continue;
         };
         let value = value.clone();
-        if let Some(position) = TARGET_OPTIONS
-            .iter()
-            .position(|key| xcontrol_i18n::tr(key) == value.as_str())
-        {
+        if let Some(position) = TARGET_OPTIONS.iter().position(|key| {
+            xcontrol_i18n::tr_with(key, xcontrol_i18n::Lang::ZhCn) == value.as_str()
+                || xcontrol_i18n::tr_with(key, xcontrol_i18n::Lang::En) == value.as_str()
+        }) {
             selection[index] = target_from_index(position);
         }
     }
@@ -434,131 +434,89 @@ pub(super) fn render(
         .accessibility_label(xcontrol_i18n::tr("label.mapping_preset"))
         .placeholder(xcontrol_i18n::tr("mapping.ph_preset"));
 
-    let mut page = v_flex()
-        .gap_3()
-        .child(
-            div()
-                .child(xcontrol_i18n::tr("mapping.intro"))
-                .text_size(px(12.))
-                .text_color(muted),
-        )
-        // 预设 + 直通行。
-        .child(
-            gpui_kit::component::h_flex()
-                .gap_4()
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .child(xcontrol_i18n::tr("mapping.preset"))
-                                .text_size(px(12.))
-                                .text_color(muted),
-                        )
-                        .child(div().w(px(220.)).child(preset_select)),
-                )
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .child(xcontrol_i18n::tr("mapping.passthrough_hint"))
-                                .text_size(px(12.))
-                                .text_color(muted),
-                        )
-                        .child(
-                            Switch::new("mapping-passthrough")
-                                .checked(keymap.passthrough)
-                                .on_click({
-                                    let passthrough = !keymap.passthrough;
-                                    cx.listener(move |view: &mut SettingsView, _ev, _window, cx| {
-                                        tracing::info!(target: "app::settings", passthrough,
-                                            "直通开关变更（即时生效，docs/06 §4.1）");
-                                        view.commit_config(
-                                            xcontrol_i18n::tr("label.passthrough"),
-                                            |config| {
-                                                config.keymap.passthrough = passthrough;
-                                                Ok(())
-                                            },
-                                        );
-                                        cx.notify();
-                                    })
-                                }),
-                        ),
-                ),
-        );
+    // 预设 + 直通模式卡片。
+    let top_card = kit::card_list(&theme)
+        .child(kit::setting_row(
+            xcontrol_i18n::tr("mapping.preset"),
+            None,
+            div().w(px(210.)).child(preset_select).into_any_element(),
+            &theme,
+        ))
+        .child(kit::divider(&theme))
+        .child(kit::setting_row(
+            xcontrol_i18n::tr("label.passthrough"),
+            Some(xcontrol_i18n::tr("mapping.passthrough_hint").into()),
+            Switch::new("mapping-passthrough")
+                .checked(keymap.passthrough)
+                .on_click({
+                    let passthrough = !keymap.passthrough;
+                    cx.listener(move |view: &mut SettingsView, _ev, _window, cx| {
+                        tracing::info!(
+                            target: "app::settings",
+                            passthrough,
+                            "mapping passthrough toggled"
+                        );
+                        view.commit_config(xcontrol_i18n::tr("label.passthrough"), |config| {
+                            config.keymap.passthrough = passthrough;
+                            Ok(())
+                        });
+                        cx.notify();
+                    })
+                })
+                .into_any_element(),
+            &theme,
+        ));
 
-    // —— 功能键映射（主 UI，11-21 实测反馈：5 行左右下拉选择）——
-    let mut func_section = v_flex()
-        .gap_1()
-        .child(
-            div()
-                .child(xcontrol_i18n::tr("mapping.func_keys_title"))
-                .text_size(px(13.))
-                .font_weight(FontWeight::MEDIUM),
-        )
-        .child(
-            div()
-                .child(xcontrol_i18n::tr("mapping.func_keys_hint"))
-                .text_size(px(12.))
-                .text_color(muted),
-        )
-        .child(
-            gpui_kit::component::h_flex()
-                .gap_3()
-                .child(
-                    div()
-                        .w(px(140.))
-                        .child(xcontrol_i18n::tr("mapping.col_source"))
-                        .text_size(px(12.))
-                        .text_color(muted),
-                )
-                .child(
-                    div()
-                        .w(px(180.))
-                        .child(xcontrol_i18n::tr("mapping.col_target"))
-                        .text_size(px(12.))
-                        .text_color(muted),
-                ),
-        );
+    // —— 功能键映射卡片（5 行左右下拉选择，紧凑行高确保高级折叠区首屏可达）——
+    let mut func_card = kit::card_list(&theme);
     for (index, (label_key, source)) in FUNC_ROWS.iter().enumerate() {
+        if index > 0 {
+            func_card = func_card.child(kit::divider(&theme));
+        }
         let row_select = Select::new(&view.mapping.func_selects[index])
             .accessibility_label(xcontrol_i18n::tr(label_key))
             .disabled(source.is_none());
-        func_section = func_section.child(
-            gpui_kit::component::h_flex()
-                .gap_3()
-                .items_center()
-                .id(("mapping-func-row", index))
-                .child(
-                    div()
-                        .w(px(140.))
-                        .child(xcontrol_i18n::tr(label_key))
-                        .text_size(px(13.)),
-                )
-                .child(div().child("→").text_color(muted))
-                .child(div().w(px(180.)).child(row_select)),
+        let mut left = v_flex().flex_1().min_w(px(0.)).child(
+            div()
+                .child(xcontrol_i18n::tr(label_key))
+                .text_size(px(12.5))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(theme.foreground),
         );
         if source.is_none() {
-            func_section = func_section.child(
+            left = left.child(
                 div()
                     .child(xcontrol_i18n::tr("mapping.tab_unsupported"))
                     .text_size(px(11.))
                     .text_color(muted),
             );
         }
+        func_card = func_card.child(
+            gpui_kit::component::h_flex()
+                .id(("mapping-func-row", index))
+                .w_full()
+                .px_4()
+                .py(px(7.))
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .child(left)
+                .child(div().w(px(185.)).flex_shrink_0().child(row_select)),
+        );
     }
-    page = page.child(func_section);
 
-    // —— 高级 · 自定义规则（折叠区，默认收起）——
+    // —— 高级 · 自定义规则（折叠卡片）——
     let advanced_open = view.mapping.advanced_open;
     let toggle_label = if advanced_open {
         format!("▾ {}", xcontrol_i18n::tr("mapping.advanced_title"))
     } else {
         format!("▸ {}", xcontrol_i18n::tr("mapping.advanced_title"))
     };
-    let mut advanced = v_flex().gap_1().child(
+    let mut advanced = kit::card(&theme).p_3().gap_2().child(
         gpui_kit::component::h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
             .gap_2()
             .child(
                 Button::new("mapping-advanced-toggle")
@@ -568,8 +526,14 @@ pub(super) fn render(
                     .on_click(
                         cx.listener(move |view: &mut SettingsView, _ev, _window, cx| {
                             view.mapping.advanced_open = !view.mapping.advanced_open;
-                            tracing::debug!(target: "app::settings",
-                            open = view.mapping.advanced_open, "高级规则折叠区切换");
+                            if view.mapping.advanced_open {
+                                view.page_scroll.scroll_to_bottom();
+                            }
+                            tracing::debug!(
+                                target: "app::settings",
+                                open = view.mapping.advanced_open,
+                                "toggled advanced mapping rules"
+                            );
                             cx.notify();
                         }),
                     ),
@@ -577,17 +541,35 @@ pub(super) fn render(
             .child(
                 div()
                     .child(xcontrol_i18n::tr("mapping.advanced_hint"))
-                    .text_size(px(12.))
+                    .text_size(px(11.5))
                     .text_color(muted),
             ),
     );
     if advanced_open {
         advanced = advanced
+            .child(kit::divider(&theme))
             .child(advanced_rules_table(view, cx))
             .child(advanced_add_form(view, cx));
     }
-    page = page.child(advanced);
-    page
+
+    v_flex()
+        .gap_3()
+        .child(kit::page_header(
+            xcontrol_i18n::tr("page.mapping"),
+            xcontrol_i18n::tr("mapping.intro"),
+            &theme,
+        ))
+        .child(top_card)
+        .child(
+            v_flex()
+                .gap_1()
+                .child(kit::section_title(
+                    xcontrol_i18n::tr("mapping.func_keys_title"),
+                    &theme,
+                ))
+                .child(func_card),
+        )
+        .child(advanced)
 }
 
 /// 高级区：规则表（展示 + 删除；形态 2 修饰键规则由功能键选择器重建，不在此删）。
@@ -621,7 +603,7 @@ fn advanced_rules_table(view: &mut SettingsView, cx: &mut Context<SettingsView>)
                         .danger()
                         .compact()
                         .on_click(cx.listener(move |view: &mut SettingsView, _ev, _window, cx| {
-                            tracing::info!(target: "app::settings", index, "删除映射规则（即时生效）");
+                            tracing::debug!(target: "app::settings", index, "mapping rule removed");
                             view.commit_config(xcontrol_i18n::tr("label.rule_delete"), |config| {
                                 if index >= config.keymap.rules.len() {
                                     return Err(xcontrol_i18n::tr("mapping.err_stale_index").to_owned());
@@ -697,8 +679,8 @@ fn add_rule(view: &mut SettingsView, window: &mut Window, cx: &mut Context<Setti
     let action = view.mapping.action_input.read(cx).value().trim().to_owned();
     match build_rule(&trigger, &action) {
         Ok(rule) => {
-            tracing::info!(target: "app::settings", "新增映射规则（即时生效）");
-            view.commit_config(xcontrol_i18n::tr("label.rule_add"), |config| {
+            tracing::debug!(target: "app::settings", "mapping rule added");
+            let committed = view.commit_config(xcontrol_i18n::tr("label.rule_add"), |config| {
                 if config.keymap.rules.len() >= xcontrol_config::KEYMAP_MAX_RULES {
                     return Err(xcontrol_i18n::trf(
                         "mapping.err_limit",
@@ -708,13 +690,15 @@ fn add_rule(view: &mut SettingsView, window: &mut Window, cx: &mut Context<Setti
                 config.keymap.rules.push(rule);
                 Ok(())
             });
-            // 成功后清空表单（set_value 需要 window）。
-            view.mapping.trigger_input.update(cx, |state, cx| {
-                state.set_value("", window, cx);
-            });
-            view.mapping.action_input.update(cx, |state, cx| {
-                state.set_value("", window, cx);
-            });
+            if committed {
+                // 仅提交成功后清空表单，校验/落盘失败保留用户输入。
+                view.mapping.trigger_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+                view.mapping.action_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+            }
         }
         Err(error) => {
             view.notify_text(error, true);

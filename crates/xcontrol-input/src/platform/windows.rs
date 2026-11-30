@@ -123,9 +123,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetMessageW,
-    GetSystemMetrics, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP,
-    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetSystemMetrics, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
+    LLKHF_LOWER_IL_INJECTED, LLKHF_UP, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WHEEL_DELTA, WM_HOTKEY,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
@@ -247,8 +248,8 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
 /// 接收端关闭时 `send` 失败静默忽略（捕获正在关闭）。
 fn translate_keyboard(kbdll: &KBDLLHOOKSTRUCT) {
     with_shared(|shared| {
-        // injected：SendInput 事件回流（本进程或他进程合成）——丢弃防回环。
-        if kbdll.flags.contains(LLKHF_INJECTED) {
+        // injected：SendInput 事件回流（本进程或低完整性级别进程合成）——丢弃防回环。
+        if kbdll.flags.contains(LLKHF_INJECTED) || kbdll.flags.contains(LLKHF_LOWER_IL_INJECTED) {
             return;
         }
         let extended = kbdll.flags.contains(LLKHF_EXTENDED);
@@ -276,11 +277,17 @@ fn translate_keyboard(kbdll: &KBDLLHOOKSTRUCT) {
 
 /// 鼠标 LL 事件 → 协议事件（回调线程；零慢操作）。
 fn translate_mouse(msll: &MSLLHOOKSTRUCT, msg: u32) {
-    // injected 过滤（LLMHF_*：0.62 常量值与 MS Learn 当前文档一致，模块文档）。
-    if msll.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0 {
-        return;
-    }
+    // injected 过滤（LLMHF_*）：WM_MOUSEMOVE 仍需同步更新 last_mouse_{x,y} 基点，
+    // 否则下一次物理鼠标移动会把注入/warp 的位移错算成巨大跳变 delta。
+    let injected = msll.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0;
     with_shared(|shared| {
+        if injected {
+            if msg == WM_MOUSEMOVE {
+                shared.last_mouse_x.store(msll.pt.x, Ordering::Relaxed);
+                shared.last_mouse_y.store(msll.pt.y, Ordering::Relaxed);
+            }
+            return;
+        }
         let event = match msg {
             WM_MOUSEMOVE => {
                 // LL 鼠标事件无 delta 字段：与上一事件坐标做差（AHK/rustdesk 同法）。
@@ -298,9 +305,9 @@ fn translate_mouse(msll: &MSLLHOOKSTRUCT, msg: u32) {
             WM_RBUTTONDOWN | WM_RBUTTONUP => Some(mouse_button(MouseButton::Right, msg)),
             WM_MBUTTONDOWN | WM_MBUTTONUP => Some(mouse_button(MouseButton::Middle, msg)),
             WM_XBUTTONDOWN | WM_XBUTTONUP => {
-                // mouseData 低字 = XBUTTON 编号（高字保留）：1=后退、2=前进
-                // （docs/02 §4.2 button 表 3/4；与 mac kCGMouseEventButtonNumber 对称）。
-                let button = match (msll.mouseData & 0xFFFF) as u16 {
+                // MSLLHOOKSTRUCT.mouseData 高字（HIWORD）= XBUTTON 编号（1=后退、2=前进）；
+                // 低字为保留字段。
+                let button = match ((msll.mouseData >> 16) & 0xFFFF) as u16 {
                     XBUTTON1 => MouseButton::Back,
                     XBUTTON2 => MouseButton::Forward,
                     _ => return,
@@ -379,11 +386,13 @@ pub fn virtual_screen_info() -> Result<VirtualScreenInfo, InputError> {
     let origin = (
         // SAFETY: GetSystemMetrics 是无副作用系统常量查询（win32 契约：任意线程可调）。
         unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) },
+        // SAFETY: 同上（GetSystemMetrics 线程安全无副作用）。
         unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) },
     );
     let size = (
         // SAFETY: 同上。
         unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) },
+        // SAFETY: 同上。
         unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) },
     );
     if size.0 <= 0 || size.1 <= 0 {
@@ -820,6 +829,13 @@ impl InputSink for WinInjector {
     }
 }
 
+impl Drop for WinInjector {
+    fn drop(&mut self) {
+        // 防卡键兜底：注入器销毁时尽力释放已按下键位与鼠标按钮。
+        let _ = self.release_all();
+    }
+}
+
 // ============================================================
 // 捕获源（InputSource 实现）
 // ============================================================
@@ -915,8 +931,11 @@ impl WinCaptureSource {
                         return;
                     }
                 };
-                // 就绪握手：宿主 start() 必须等到此步才认为捕获可用（否则 hook 尚未
-                // 安装、静默无事件——mac 后端就绪握手同构）。
+                // 就绪握手前先 PeekMessageW 强制初始化本线程消息队列，确保宿主紧接调用
+                // PostThreadMessageW(WM_QUIT) 不会因队列未创建而丢失。
+                let mut init_msg = MSG::default();
+                // SAFETY: init_msg 为栈上合法出参，PM_NOREMOVE 不消费消息，仅确保线程队列已创建。
+                let _ = unsafe { PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE) };
                 // SAFETY: GetCurrentThreadId 是无副作用系统查询（当前线程标识），
                 // 任意线程可调。
                 let thread_id = unsafe { GetCurrentThreadId() };
@@ -945,9 +964,14 @@ impl WinCaptureSource {
                 let _ = unsafe { UnhookWindowsHookEx(keyboard_hook) };
                 let _ = unsafe { UnhookWindowsHookEx(mouse_hook) };
             })
-            .map_err(|error| InputError::Platform {
-                action: "capture-spawn",
-                reason: format!("捕获线程创建失败：{error}"),
+            .map_err(|error| {
+                if let Ok(mut slot) = HOOK_SHARED.lock() {
+                    *slot = None;
+                }
+                InputError::Platform {
+                    action: "capture-spawn",
+                    reason: format!("捕获线程创建失败：{error}"),
+                }
             })?;
 
         let thread_id = ready_rx
@@ -989,23 +1013,23 @@ impl WinCaptureSource {
         self.shutdown()
     }
 
-    /// 关停公共路径（[`WinCaptureSource::stop`] 与 [`Drop`] 共用）。
+    /// 关停公共路径（[`WinCaptureSource::stop`] 与 [`Drop`] 共用；幂等守卫防二次发 WM_QUIT）。
     fn shutdown(&mut self) -> Result<(), InputError> {
+        let Some(worker) = self.worker.take() else {
+            return Ok(());
+        };
         // 1) 先摘共享：此后任何迟到回调在 with_shared 处短路、事件只透传不投递。
         if let Ok(mut slot) = HOOK_SHARED.lock() {
             *slot = None;
         }
         // 2) 投 WM_QUIT 唤醒消息泵（线程可能已自行退出：错误静默，join 为准）。
-        // SAFETY: thread_id 是就绪握手回传的合法线程标识；WM_QUIT 为 Win32 预留
-        // 消息，参数恒 (0, 0)。PostThreadMessageW 不重入输入系统。
+        // SAFETY: thread_id 是就绪握手回传的合法线程标识，且 worker 尚未 join 不会被 OS 复用。
         let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         // 3) join：等待泵退出 + 双 unhook 完成（unhook 在线程内做，宿主不可达句柄）。
-        if let Some(worker) = self.worker.take() {
-            worker.join().map_err(|_| InputError::Platform {
-                action: "capture-stop",
-                reason: "捕获线程 panic".into(),
-            })?;
-        }
+        worker.join().map_err(|_| InputError::Platform {
+            action: "capture-stop",
+            reason: "捕获线程 panic".into(),
+        })?;
         Ok(())
     }
 }
@@ -1144,6 +1168,18 @@ pub struct WinHotkeySource {
     worker: Option<JoinHandle<()>>,
 }
 
+// 手写 Debug（app 的 PlatformHotkeySource derive 需要；只投影可读面：
+// 事件接收端 + 泵线程 id + 工作线程存活性，与 X11HotkeySource 对称）。
+impl std::fmt::Debug for WinHotkeySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WinHotkeySource")
+            .field("receiver", &self.receiver)
+            .field("thread_id", &self.thread_id)
+            .field("worker_alive", &self.worker.is_some())
+            .finish()
+    }
+}
+
 /// 注册线程的就绪载荷：`Ok(线程 id)` 或 `Err(原因)`。
 type HotkeyReadyPayload = Result<u32, String>;
 
@@ -1214,22 +1250,23 @@ impl WinHotkeySource {
         }
     }
 
-    /// 关停公共路径（[`WinHotkeySource::stop`] 与 [`Drop`] 共用）。
+    /// 关停公共路径（[`WinHotkeySource::stop`] 与 [`Drop`] 共用；幂等守卫防二次发 WM_QUIT）。
     fn shutdown(&mut self) -> Result<(), InputError> {
+        let Some(worker) = self.worker.take() else {
+            return Ok(());
+        };
         // 1) 先摘共享：迟到的 WM_HOTKEY 在 with_shared_hotkey 处短路丢弃。
         if let Ok(mut slot) = HOTKEY_SHARED.lock() {
             *slot = None;
         }
         // 2) 投 WM_QUIT 唤醒消息泵（线程可能已自行退出：错误静默，join 为准）。
-        // SAFETY: thread_id 是就绪握手回传的合法线程标识；WM_QUIT 参数恒 (0,0)。
+        // SAFETY: thread_id 是就绪握手回传的合法线程标识，且 worker 尚未 join 不会被 OS 复用。
         let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         // 3) join：等待泵退出 + 全量注销 + 窗口销毁完成（都在线程内做）。
-        if let Some(worker) = self.worker.take() {
-            worker.join().map_err(|_| InputError::Platform {
-                action: "hotkey-stop",
-                reason: "热键线程 panic".into(),
-            })?;
-        }
+        worker.join().map_err(|_| InputError::Platform {
+            action: "hotkey-stop",
+            reason: "热键线程 panic".into(),
+        })?;
         Ok(())
     }
 }
@@ -1313,6 +1350,7 @@ fn run_hotkey_thread(
         };
         let Some(vk) = crate::winkeymap::xkey_to_vk(combo.key) else {
             rollback_hotkeys(Some(hwnd), &registered);
+            // SAFETY: hwnd 为本线程刚创建的合法窗口（同线程销毁，Win32 契约）。
             let _ = unsafe { DestroyWindow(hwnd) };
             let _ = ready_tx.send(Err(format!(
                 "热键 {} 主键无 VK 映射（winkeymap::xkey_to_vk = None；见该模块覆盖范围）",
@@ -1326,6 +1364,7 @@ fn run_hotkey_thread(
             unsafe { RegisterHotKey(Some(hwnd), hotkey_id_index(id), hotkey_modifiers(combo), vk) }
         {
             rollback_hotkeys(Some(hwnd), &registered);
+            // SAFETY: hwnd 为本线程刚创建的合法窗口（同线程销毁，Win32 契约）。
             let _ = unsafe { DestroyWindow(hwnd) };
             let _ = ready_tx.send(Err(format!(
                 "RegisterHotKey({}) 失败（组合被其他程序占用？）：{error}",
@@ -1336,11 +1375,13 @@ fn run_hotkey_thread(
         registered.push(id);
     }
 
-    // 装静态共享（此后 WNDPROC 开始投递）→ 就绪握手 → 消息泵（监听器同款顺序：
-    // 装槽在握手前——宿主 start 返回后按下的第一组合键必然可达）。
+    // 装静态共享（此后 WNDPROC 开始投递）→ 强制初始化消息队列 → 就绪握手 → 消息泵。
     if let Ok(mut slot) = HOTKEY_SHARED.lock() {
         *slot = Some(HotkeyShared { sender });
     }
+    let mut init_msg = MSG::default();
+    // SAFETY: init_msg 为栈上合法出参，PM_NOREMOVE 仅确保线程消息队列已就绪。
+    let _ = unsafe { PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE) };
     // SAFETY: GetCurrentThreadId 无参数（返回本线程 OS id）。
     let thread_id = unsafe { GetCurrentThreadId() };
     if ready_tx.send(Ok(thread_id)).is_err() {

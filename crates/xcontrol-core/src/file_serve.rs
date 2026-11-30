@@ -16,6 +16,12 @@ use xcontrol_proto::{FileExpand, FilePullReq, FileRefAnnounce};
 /// 每连接同时活动 transfer 上限（docs/02 §4.6 防护规则 7）。
 pub const MAX_ACTIVE_TRANSFERS: usize = 4;
 
+/// 单连接清单注册表上限（防止长期会话无限积累已过期清单）。
+pub const MAX_REGISTERED_MANIFESTS: usize = 32;
+
+/// 单清单展开后的最大条目空间上限（防恶性嵌套展开耗尽内存）。
+pub const MAX_MANIFEST_ENTRIES: usize = 8192;
+
 /// 已登记的清单元数据（下标空间 + 条目尺寸/种类表；不含路径）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RegisteredManifest {
@@ -98,8 +104,20 @@ impl FileServe {
     }
 
     /// `FileRefAnnounce` 登记（幂等：重复 transfer_id 以最新为准——
-    /// 发送端重发清单时刷新条目空间）。
+    /// 发送端重发清单时刷新条目空间；超过 [`MAX_REGISTERED_MANIFESTS`] 时
+    /// 淘汰最早的非活动清单，防止内存无限增长）。
     pub fn register(&mut self, announce: &FileRefAnnounce) {
+        if self.manifests.get(announce.transfer_id).is_none()
+            && self.manifests.keys.len() >= MAX_REGISTERED_MANIFESTS
+            && let Some(evict_pos) = self
+                .manifests
+                .keys
+                .iter()
+                .position(|id| !self.active.contains(id))
+        {
+            self.manifests.keys.remove(evict_pos);
+            self.manifests.values.remove(evict_pos);
+        }
         self.manifests.insert(
             announce.transfer_id,
             RegisteredManifest {
@@ -113,8 +131,8 @@ impl FileServe {
         );
     }
 
-    /// `FileExpand` 展开：`base` 必须等于该 transfer 当前下标空间上界
-    /// （docs/02 §4.6 防护规则 2，接收端对齐校验的同源规则）；不连续 = 违规。
+    /// `FileExpand` 展开：`base` 必须等于该 transfer 当前下标空间上界，
+    /// `parent` 必须指向已知目录条目，展开后总条目数不超过 [`MAX_MANIFEST_ENTRIES`]。
     pub fn register_expand(&mut self, expand: &FileExpand) -> Result<(), String> {
         let Some(manifest) = self.manifests.get_mut_for_write(expand.transfer_id) else {
             return Err(format!(
@@ -122,12 +140,27 @@ impl FileServe {
                 expand.transfer_id
             ));
         };
+        if manifest.entry_kinds.get(expand.parent as usize) != Some(&true) {
+            return Err(format!(
+                "Expand parent {} 非已知目录条目（下标空间 {}）",
+                expand.parent,
+                manifest.entry_kinds.len()
+            ));
+        }
         if expand.base != manifest.entry_sizes.len() as u32 {
             return Err(format!(
                 "Expand base {} 不等于下标空间上界 {}",
                 expand.base,
                 manifest.entry_sizes.len()
             ));
+        }
+        if manifest
+            .entry_sizes
+            .len()
+            .saturating_add(expand.entries.len())
+            > MAX_MANIFEST_ENTRIES
+        {
+            return Err(format!("Expand 后总条目数超上限 {MAX_MANIFEST_ENTRIES}"));
         }
         manifest
             .entry_sizes
@@ -157,9 +190,21 @@ impl FileServe {
                 ),
             };
         };
-        if req.offset >= *size {
+        let is_dir = manifest
+            .entry_kinds
+            .get(req.entry as usize)
+            .copied()
+            .unwrap_or(false);
+        // 目录或 0 字节文件仅允许 offset == 0；非零普通文件要求 offset < size。
+        if is_dir {
+            if req.offset != 0 {
+                return ServeVerdict::Violation {
+                    reason: format!("目录 PullReq 不允许非零 offset {}", req.offset),
+                };
+            }
+        } else if req.offset > *size || (*size > 0 && req.offset == *size) {
             return ServeVerdict::Violation {
-                reason: format!("PullReq offset {} ≥ 条目 size {size}", req.offset),
+                reason: format!("PullReq offset {} 超出条目 size {size}", req.offset),
             };
         }
         if !self.active.contains(&req.transfer_id) {
@@ -341,12 +386,36 @@ mod tests {
         );
     }
 
-    /// FileExpand：base 连续性校验 + 下标空间增长后新条目可拉。
+    /// FileExpand：base 连续性校验 + parent 目录校验 + 下标空间增长后新条目可拉。
     #[test]
     fn expand_extends_index_space() {
         let mut serve = FileServe::new();
-        serve.register(&announce(1, &[10]));
-        serve.register(&announce(1, &[10])); // 幂等覆盖
+        let dir_announce = FileRefAnnounce {
+            transfer_id: 1,
+            origin_id: [1; 16],
+            origin_seq: 1,
+            entries: vec![FileEntry {
+                name: "dir0".to_owned(),
+                size: 0,
+                mtime_ms: 0,
+                kind: FileEntryKind::Dir,
+                children: 1,
+            }],
+            total_bytes: 0,
+            copied_at_ms: 0,
+        };
+        serve.register(&dir_announce);
+        serve.register(&dir_announce); // 幂等覆盖
+        // 0 字节目录拉取 offset=0 合法，offset>0 违规
+        assert!(matches!(
+            serve.on_pull(&pull(1, 0, 0)),
+            ServeVerdict::Grant { remaining: 0, .. }
+        ));
+        assert!(matches!(
+            serve.on_pull(&pull(1, 0, 1)),
+            ServeVerdict::Violation { .. }
+        ));
+        serve.release(1);
         let bad = FileExpand {
             transfer_id: 1,
             parent: 0,
@@ -371,6 +440,18 @@ mod tests {
                 remaining: 7
             },
             "展开后的新下标可拉取"
+        );
+        // 0 字节普通文件拉取 offset=0 合法
+        serve.register(&announce(2, &[0]));
+        assert_eq!(
+            serve.on_pull(&pull(2, 0, 0)),
+            ServeVerdict::Grant {
+                transfer_id: 2,
+                entry: 0,
+                offset: 0,
+                remaining: 0
+            },
+            "0 字节文件应允许 offset=0 拉取"
         );
 
         let mut serve = FileServe::new();

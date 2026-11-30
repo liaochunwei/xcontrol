@@ -22,12 +22,12 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::select::{Select, SelectState};
-use gpui_kit::component::{ActiveTheme, IndexPath, v_flex};
+use gpui_kit::component::{ActiveTheme, IconName, IndexPath, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Entity, SharedString, Window, div, px};
 use xcontrol_config::{Config, Direction, LayoutScreen};
 
-use super::SettingsView;
+use super::{SettingsView, kit};
 
 /// 方位下拉选项（key 序 = [`DIRECTIONS`] 定义序；显示名经文案表现取——FR-6.5，
 /// 下拉选项为构造期快照，语言切换后本控件重建对齐）。
@@ -99,13 +99,18 @@ fn direction_label(direction: Direction) -> &'static str {
     }
 }
 
-/// 显示名 → 方位（[`DIRECTION_KEYS`] 序的唯一解析点）。
+/// 显示名 → 方位（[`DIRECTION_KEYS`] 序的唯一解析点；同时匹配 zh-CN 与 en，
+/// 防止窗口内切换语言后旧下拉快照串匹配失败）。
 #[must_use]
 fn parse_direction(label: &str) -> Option<Direction> {
     DIRECTIONS
         .iter()
-        .copied()
-        .find(|direction| direction_label(*direction) == label)
+        .zip(DIRECTION_KEYS.iter())
+        .find(|&(_, key)| {
+            xcontrol_i18n::tr_with(key, xcontrol_i18n::Lang::ZhCn) == label
+                || xcontrol_i18n::tr_with(key, xcontrol_i18n::Lang::En) == label
+        })
+        .map(|(&direction, _)| direction)
 }
 
 /// 条目摘要（条目表行文本；锚点语义与 `merge_layout` 解析一致；FR-6.5 文案表）。
@@ -171,137 +176,157 @@ pub(super) fn render(
     let muted = theme.muted_foreground;
     let layout = &view.config.layout;
 
-    let mut page = v_flex().gap_3().child(
-        div()
-            .child(xcontrol_i18n::tr("layout.intro"))
-            .text_size(px(12.))
-            .text_color(muted),
-    );
-
-    // 本机屏幕（只读列表——运行时快照投影，纯投影红线：不查平台）。
-    let mut local = v_flex().gap_1().child(
-        div()
-            .child(xcontrol_i18n::tr("layout.local_screens"))
-            .text_size(px(12.))
-            .text_color(muted),
-    );
+    // 本机屏幕卡片（只读列表——运行时快照投影）。
+    let mut local_card = kit::card_list(&theme);
     if view.state.local_screens.is_empty() {
-        local = local.child(
+        local_card = local_card.child(
             div()
+                .px_4()
+                .py_3()
                 .child(xcontrol_i18n::tr("layout.no_session"))
                 .text_size(px(12.))
                 .text_color(muted),
         );
+    } else {
+        for (index, name) in view.state.local_screens.iter().enumerate() {
+            if index > 0 {
+                local_card = local_card.child(kit::divider(&theme));
+            }
+            local_card =
+                local_card.child(div().id(("layout-local-screen", index)).child(kit::kv_row(
+                    SharedString::from(xcontrol_i18n::trf(
+                        "layout.local_screen_item",
+                        &[("name", name), ("index", &index.to_string())],
+                    )),
+                    format!("#{index}"),
+                    theme.muted_foreground,
+                    &theme,
+                )));
+        }
     }
-    for (index, name) in view.state.local_screens.iter().enumerate() {
-        local = local.child(
-            div()
-                .id(("layout-local-screen", index))
-                .child(SharedString::from(format!("{name}（{index}）")))
-                .text_size(px(13.)),
-        );
-    }
-    page = page.child(local);
 
-    // 外接（从机）屏条目表（展示 + 删除）。
-    let mut table = v_flex().gap_1().child(
-        div()
-            .child(xcontrol_i18n::trf(
-                "layout.entries",
-                &[("n", &layout.screens.len().to_string())],
-            ))
-            .text_size(px(12.))
-            .text_color(muted),
-    );
-    for (index, entry) in layout.screens.iter().enumerate() {
-        table = table.child(
-            gpui_kit::component::h_flex()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .id(("layout-entry", index))
-                        .child(SharedString::from(entry_summary(entry)))
-                        .text_size(px(13.)),
-                )
-                .child(
-                    Button::new(("layout-entry-del", index))
-                        .label(xcontrol_i18n::tr("common.delete"))
-                        .danger()
-                        .compact()
-                        .on_click(
-                            cx.listener(move |view: &mut SettingsView, _ev, _window, cx| {
-                                tracing::info!(target: "app::settings", index,
-                                "删除布局条目（主控会话内重新下发）");
-                                view.commit_config(
-                                    xcontrol_i18n::tr("label.layout_delete"),
-                                    |config| {
-                                        if index >= config.layout.screens.len() {
-                                            return Err(xcontrol_i18n::tr(
-                                                "layout.err_stale_index",
-                                            )
-                                            .to_owned());
-                                        }
-                                        let _ = config.layout.screens.remove(index);
-                                        Ok(())
-                                    },
-                                );
-                                cx.notify();
-                            }),
-                        ),
-                ),
-        );
-    }
+    // 外接（工作机）屏条目卡片（展示 + 删除）。
+    let mut entries_card = kit::card_list(&theme);
     if layout.screens.is_empty() {
-        table = table.child(
+        entries_card = entries_card.child(
             div()
+                .px_4()
+                .py_3()
                 .child(xcontrol_i18n::tr("layout.no_entries"))
                 .text_size(px(12.))
                 .text_color(muted),
         );
-    }
-    page = page.child(table);
-
-    // 新增条目表单（名称 + 锚点 + 方位下拉）。
-    page = page.child(
-        v_flex()
-            .gap_2()
-            .p_3()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .child(xcontrol_i18n::tr("layout.add_hint"))
-                    .text_size(px(12.))
-                    .text_color(muted),
-            )
-            .child(
-                gpui_kit::component::h_flex()
+    } else {
+        for (index, entry) in layout.screens.iter().enumerate() {
+            if index > 0 {
+                entries_card = entries_card.child(kit::divider(&theme));
+            }
+            let dir_badge = entry.direction.map_or_else(
+                || xcontrol_i18n::tr("layout.standalone_anchor").to_owned(),
+                |d| direction_label(d).to_owned(),
+            );
+            let del_btn = Button::new(("layout-entry-del", index))
+                .label(xcontrol_i18n::tr("common.delete"))
+                .icon(IconName::Delete)
+                .danger()
+                .compact()
+                .on_click(
+                    cx.listener(move |view: &mut SettingsView, _ev, _window, cx| {
+                        tracing::info!(target: "app::settings", index, "layout entry removed");
+                        view.commit_config(xcontrol_i18n::tr("label.layout_delete"), |config| {
+                            if index >= config.layout.screens.len() {
+                                return Err(xcontrol_i18n::tr("layout.err_stale_index").to_owned());
+                            }
+                            let _ = config.layout.screens.remove(index);
+                            Ok(())
+                        });
+                        cx.notify();
+                    }),
+                );
+            entries_card = entries_card.child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
                     .gap_2()
-                    .child(div().w(px(160.)).child(Input::new(&view.layout.name_input)))
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
-                            .w(px(200.))
-                            .child(Input::new(&view.layout.anchor_input)),
+                            .flex_1()
+                            .min_w(px(0.))
+                            .id(("layout-entry", index))
+                            .child(SharedString::from(entry_summary(entry)))
+                            .text_size(px(13.)),
                     )
-                    .child(
-                        div().w(px(140.)).child(
-                            Select::new(&view.layout.direction_select)
-                                .accessibility_label(xcontrol_i18n::tr("layout.direction"))
-                                .placeholder(xcontrol_i18n::tr("layout.direction")),
-                        ),
-                    )
-                    .child(
-                        Button::new("layout-entry-add")
-                            .label(xcontrol_i18n::tr("common.add"))
-                            .on_click(cx.listener(|view: &mut SettingsView, _ev, window, cx| {
-                                add_entry_from_form(view, window, cx);
-                            })),
+                    .child(kit::badge(dir_badge, theme.secondary, theme.foreground))
+                    .child(del_btn),
+            );
+        }
+    }
+
+    // 新增条目卡片（名称 + 锚点 + 方位下拉 + 添加）。
+    let add_card = kit::card(&theme)
+        .child(
+            div()
+                .child(xcontrol_i18n::tr("layout.add_hint"))
+                .text_size(px(12.))
+                .text_color(muted),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().flex_1().child(Input::new(&view.layout.name_input)))
+                .child(div().flex_1().child(Input::new(&view.layout.anchor_input)))
+                .child(
+                    div().w(px(120.)).child(
+                        Select::new(&view.layout.direction_select)
+                            .accessibility_label(xcontrol_i18n::tr("layout.direction"))
+                            .placeholder(xcontrol_i18n::tr("layout.direction")),
                     ),
-            ),
-    );
-    page
+                )
+                .child(
+                    Button::new("layout-entry-add")
+                        .primary()
+                        .compact()
+                        .icon(IconName::Plus)
+                        .label(xcontrol_i18n::tr("common.add"))
+                        .on_click(cx.listener(|view: &mut SettingsView, _ev, window, cx| {
+                            add_entry_from_form(view, window, cx);
+                        })),
+                ),
+        );
+
+    v_flex()
+        .gap_4()
+        .child(kit::page_header(
+            xcontrol_i18n::tr("page.layout"),
+            xcontrol_i18n::tr("layout.intro"),
+            &theme,
+        ))
+        .child(
+            v_flex()
+                .gap_2()
+                .child(kit::section_title(
+                    xcontrol_i18n::tr("layout.local_screens"),
+                    &theme,
+                ))
+                .child(local_card),
+        )
+        .child(
+            v_flex()
+                .gap_2()
+                .child(kit::section_title(
+                    xcontrol_i18n::trf(
+                        "layout.entries",
+                        &[("n", &layout.screens.len().to_string())],
+                    ),
+                    &theme,
+                ))
+                .child(entries_card),
+        )
+        .child(add_card)
 }
 
 /// 新增条目提交（就地校验：名称/重复 id；方位下拉恒有选中项）。
@@ -319,22 +344,23 @@ fn add_entry_from_form(
         .selected_value()
         .and_then(|label| parse_direction(label))
         .or_else(|| {
-            tracing::warn!(target: "app::settings", "方位下拉无选中项（防御分支：默认右侧）");
+            tracing::warn!(target: "app::settings", "direction selector empty; defaulting to Right");
             Some(Direction::Right)
         });
     match build_entry(&name, &anchor, direction) {
         Ok(entry) => {
             let mut rejected = None;
-            view.commit_config(
-                xcontrol_i18n::tr("label.layout_add"),
-                |config| match add_entry(&mut config.layout.screens, entry.clone()) {
-                    Ok(()) => Ok(()),
-                    Err(error) => {
-                        rejected = Some(error.clone());
-                        Err(error)
-                    }
-                },
-            );
+            let committed =
+                view.commit_config(
+                    xcontrol_i18n::tr("label.layout_add"),
+                    |config| match add_entry(&mut config.layout.screens, entry.clone()) {
+                        Ok(()) => Ok(()),
+                        Err(error) => {
+                            rejected = Some(error.clone());
+                            Err(error)
+                        }
+                    },
+                );
             if let Some(error) = rejected {
                 // commit_config 已就地提示 save 校验失败；重复 id 的表单级原因
                 // 这里补一条更具体的提示（同一提示条，覆盖文案）。
@@ -342,10 +368,10 @@ fn add_entry_from_form(
                     xcontrol_i18n::trf("layout.err_not_saved", &[("error", &error)]),
                     true,
                 );
-            } else {
-                tracing::info!(target: "app::settings", name = %entry.id,
-                    "新增布局条目（主控会话内重新下发，docs/06 §4.1 layout 行）");
-                // 成功后清空表单（set_value 需要 window）。
+            } else if committed {
+                tracing::debug!(target: "app::settings", name = %entry.id,
+                    "layout entry added");
+                // 仅落盘/提交成功后清空表单（校验或写盘失败时保留用户输入以便修改）。
                 view.layout.name_input.update(cx, |state, cx| {
                     state.set_value("", window, cx);
                 });

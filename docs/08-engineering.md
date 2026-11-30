@@ -63,14 +63,14 @@ xcontrol-core → xcontrol-proto, xcontrol-config   # 无 IO、无平台 API
   - 库 crate 用 `thiserror` 定义错误类型；
   - bin（app/cli）顶层用 `anyhow`；
   - 禁止 `unwrap()/expect()` 出现在任何可能由外部输入触发的路径（测试代码除外）；CI 用 `clippy::unwrap_used` 限制非测试代码。
-- **日志**：统一 `tracing` + `tracing-subscriber`（fmt + 滚动文件），子系统和 span 命名规范见 `xcontrol-app` 模板（子系统 target 命名审计表：`.trellis/spec/rust-core/logging-targets.md`，新子系统先改表）；禁止 `println!` 调试输出入库。级别口径（NFR-8，11-17-m3-status）：`config [general].log_level` + `--log-level` 覆盖 + `XCONTROL_LOG` 追加子系统指令（env 风格如 `net::=debug`；RUST_LOG 有意不读——口径单一）；滚动文件写 `<data_dir>/logs/`（前缀 `xcontrol.log.`，daily rotation，保留 14 天自清理）；事件字段名命中黑名单（code/secret/password/token/passphrase/psk/key）机械替换 `[REDACTED]`（防御纵深，宁可过度脱敏）。
+- **日志**：统一 `tracing` + `tracing-subscriber`（fmt + 滚动文件），子系统和 span 命名规范见 `xcontrol-app` 模板（子系统 target 命名审计表：`.trellis/spec/rust-core/logging-targets.md`，新子系统先改表）；禁止 `println!` 调试输出入库。**语言与级别纪律（2026-11-30 定稿）**：运行时诊断日志统一使用简洁结构化英文（不夹带开发期任务/文档编号），默认 `INFO` 仅保留生命周期与关键状态变更（启动/监听/接入/协商/断连/换码/角色切换/配置落盘/文件挂载完成），高频探针（受控光标 1/s 采样）、每次剪贴板/文件轮询收发、边缘/热键命中、UI/托盘点击均归 `DEBUG` 或 `TRACE`。级别口径（NFR-8，11-17-m3-status）：`config [general].log_level` + `--log-level` 覆盖 + `XCONTROL_LOG` 追加子系统指令（env 风格如 `net::=debug`；RUST_LOG 有意不读——口径单一）；滚动文件写 `<data_dir>/logs/`（前缀 `xcontrol.log.`，daily rotation，保留 14 天自清理）；事件字段名命中黑名单（code/secret/password/token/passphrase/psk/key）机械替换 `[REDACTED]`（防御纵深，宁可过度脱敏）。
 - **异步运行时**：统一 `tokio`（网络、发现）；**输入平台层不用 async**（系统回调线程模型），与 tokio 之间用 `tokio::sync::mpsc` 桥接。
 - **unsafe 与 lints**：workspace `unsafe_code = deny` 对平台模块的放行方式（11-17-m2-input-macos 定稿）：crate 继承 `[lints] workspace = true` 不变，平台模块文件（`platform/macos.rs` 等）文件级 `#![allow(unsafe_code)]` 显式放行——源码内属性优先于 lint 配置，allow 落在 unsafe 实际出现的位置（局部、可见、可审查），每个 unsafe 块仍强制 `// SAFETY:`。
 - **序列化**：协议一律用 `postcard`（紧凑、no_std 兼容）；配置文件用 `toml` + `serde`。
 
 ## 3. 命名与代码组织
 
-- crate/模块：`snake_case`；平台模块统一命名：`platform/macos.rs`、`platform/windows.rs`、`platform/x11.rs`、`platform/wayland.rs`。
+- crate/模块：`snake_case`；平台模块统一命名：`platform/macos.rs`、`platform/windows.rs`、`platform/x11.rs`、`platform/wayland/`（或 `wayland.rs`）；大模块按职责拆分为子模块目录（如 `xcontrol-core::session/`、`xcontrol-app::session_rt/`、`xcontrol-input::platform::wayland/`）。
 - 平台实现统一实现 `xcontrol-input`/`xcontrol-clipboard` 定义的 trait，通过 feature 启用：`--features macos|windows|x11|wayland`。**平台自动选择不做 crate 自带 build.rs 推断**（11-17-m3-input-win 裁定，方案 B）：cargo 的 feature 解析先于构建脚本执行，build.rs 无法为自身 crate 启用 feature（循环）；它只能输出 `rustc-cfg`，而平台 cfg 判断出现在公共代码违反架构红线 2。自动选择由两个显式面承载：① `xcontrol-app` 的 **target-specific optional dependency**——cargo 原生按目标平台解析 `[target.'cfg(target_os = "…")'.dependencies]`，声明即选择（M4 app 接线平台 feature 时采用）；② 单平台发布构建由打包脚本固定 `--features` 组合。也允许显式组合（Wayland 上叠加 x11 兜底）。
 - 公共类型命名：事件类型 `XxEvent`，配置节 `XxConfig`，协议消息 `MsgXxx`（详见 [02-protocol.md](02-protocol.md)）。
 

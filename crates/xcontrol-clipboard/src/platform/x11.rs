@@ -304,6 +304,7 @@ impl X11Clipboard {
     /// [`ClipboardError::Platform`]：写入失败（serve 线程停止/协议失败）。
     pub fn write_image_png(&mut self, png: &[u8]) -> Result<WrittenMark, ClipboardError> {
         let (width, height, rgba) = crate::png_codec::decode_png_to_rgba(png)?;
+        let fingerprint = crate::fingerprint_rgba_image(width, height, &rgba);
         let image = arboard::ImageData {
             width: usize::try_from(width).map_err(|error| ClipboardError::ImageFormat {
                 reason: format!("宽度 usize 转换失败：{error}"),
@@ -322,10 +323,7 @@ impl X11Clipboard {
             })?;
         let change_count = self.counter.load(Ordering::Relaxed);
         Ok(WrittenMark {
-            fingerprint: fingerprint_content(&ClipboardContent {
-                image_png: Some(png.to_vec()),
-                ..ClipboardContent::default()
-            }),
+            fingerprint,
             change_count,
             written_at: Instant::now(),
         })

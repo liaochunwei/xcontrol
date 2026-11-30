@@ -399,7 +399,7 @@ impl EdgeSensor {
         match xcontrol_input::cursor_location() {
             Ok(point) => self.feed(point),
             Err(error) => {
-                tracing::debug!(target: "app::edge", %error, "光标查询失败（跳过本拍）");
+                tracing::debug!(target: "app::edge", %error, "cursor position query failed");
                 None
             }
         }
@@ -536,12 +536,12 @@ pub fn host_edge_sensor(poll_interval: Duration, externals: &[LayoutScreen]) -> 
     // 链尾——双 mac 屏时从机挂最右屏右侧，merge_layout 链式语义已保证）。
     let local_layout = screen_layout_from_rects(&rects);
     let layout = xcontrol_core::layout::merge_layout(&local_layout, [0; 16], [0; 16], externals);
-    tracing::info!(
+    tracing::debug!(
         target: "app::edge",
         screens = rects.len(),
         externals = externals.len(),
         main,
-        "边缘传感器就绪（合并布局快照）"
+        "edge sensor ready"
     );
     EdgeSensor::with_layout(rects, layout, main as ScreenId, poll_interval)
 }

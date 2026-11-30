@@ -82,6 +82,8 @@ pub enum HotkeyAction {
         /// 目标态（true = 暂停）。
         paused: bool,
     },
+    /// 接收对端已复制的文件清单（拉取到本机并挂板；主控与工作机两端均支持）。
+    TransferFiles,
     /// 无操作（原因随日志留痕；门控拒绝/无信令路径/无在线从机）。
     None(&'static str),
 }
@@ -151,7 +153,12 @@ pub fn route_host(
         // Pause：Running 内 toggle（paused 态按压 = 恢复）。
         HotkeyId::Pause => match state {
             SessionState::Running { paused } => HotkeyAction::SetPaused { paused: !paused },
-            _ => HotkeyAction::None("非 Running 状态无暂停语义"),
+            _ => HotkeyAction::None("not running"),
+        },
+        // ReceiveFiles：Running 未暂停时触发拉取对端挂起的文件清单。
+        HotkeyId::ReceiveFiles => match state {
+            SessionState::Running { paused: false } => HotkeyAction::TransferFiles,
+            _ => HotkeyAction::None("not running or paused"),
         },
     }
 }
@@ -163,13 +170,18 @@ pub fn route_slave(id: HotkeyId, state: &SessionState) -> HotkeyAction {
         // Pause toggle 两端同义（FR-2.8）。
         HotkeyId::Pause => match state {
             SessionState::Running { paused } => HotkeyAction::SetPaused { paused: !paused },
-            _ => HotkeyAction::None("非 Running 状态无暂停语义"),
+            _ => HotkeyAction::None("not running"),
+        },
+        // ReceiveFiles：从机侧同样可直接拉取主控复制的文件清单。
+        HotkeyId::ReceiveFiles => match state {
+            SessionState::Running { paused: false } => HotkeyAction::TransferFiles,
+            _ => HotkeyAction::None("not running or paused"),
         },
         // Next/Prev/Home：SwitchRequest 主控→从机单向（docs/02 §4.2），
         // 从机无反向信令路径——吞键语义已达成（不注入本机 OS），动作留痕。
-        HotkeyId::Next | HotkeyId::Prev | HotkeyId::BackToHost => HotkeyAction::None(
-            "从机侧无对端切换信令路径（SwitchRequest 主控→从机单向；吞键不注入）",
-        ),
+        HotkeyId::Next | HotkeyId::Prev | HotkeyId::BackToHost => {
+            HotkeyAction::None("slave cannot originate switch request")
+        }
     }
 }
 
@@ -301,8 +313,7 @@ pub fn host_capture_source() -> Option<xcontrol_input::CaptureSource> {
         Ok(source) => Some(source),
         Err(error) => {
             tracing::warn!(target: "app::hotkey", %error,
-                "主控捕获源启动失败（热键识别与捕获转发停用）：请到 {ACCESSIBILITY_GUIDANCE}；\
-                 授权后约 1s 自动恢复，无需重启应用或重建会话");
+                "failed to start host capture source; grant Accessibility permission ({ACCESSIBILITY_GUIDANCE})");
             None
         }
     }
@@ -360,18 +371,16 @@ pub fn guide_accessibility_at_startup(headless: bool) {
     let granted = xcontrol_input::check_accessibility(false).is_granted();
     match startup_guide_action(granted, headless) {
         StartupGuide::Granted => {
-            tracing::info!(target: "app::main", "辅助功能已授权：键鼠捕获/注入可用");
+            tracing::debug!(target: "app::main", "accessibility permission granted");
         }
         StartupGuide::RequestPrompt => {
             let _ = xcontrol_input::check_accessibility(true);
             tracing::warn!(target: "app::main",
-                "辅助功能未授权：已请求系统引导框——请到 {ACCESSIBILITY_GUIDANCE}\
-                 （主控需要它捕获键鼠，从机需要它注入）；主控授权后约 1s 自动恢复捕获源，无需重启应用");
+                "accessibility permission not granted; prompted user ({ACCESSIBILITY_GUIDANCE})");
         }
         StartupGuide::WarnOnly => {
             tracing::warn!(target: "app::main",
-                "辅助功能未授权（headless 模式不请求系统引导框）——请到 {ACCESSIBILITY_GUIDANCE}\
-                 （主控需要它捕获键鼠，从机需要它注入）；主控授权后约 1s 自动恢复捕获源，无需重启应用");
+                "accessibility permission not granted in headless mode ({ACCESSIBILITY_GUIDANCE})");
         }
     }
 }
@@ -444,7 +453,7 @@ impl PlatformHotkeySource {
             Ok(source) => Some(source),
             Err(error) => {
                 tracing::warn!(target: "app::hotkey", %error,
-                    "RegisterHotKey 注册失败（热键停用；组合被占用或主键无 VK 映射）");
+                    "Windows RegisterHotKey failed; global hotkeys disabled");
                 None
             }
         }
@@ -457,7 +466,7 @@ impl PlatformHotkeySource {
             Ok(source) => Some(source),
             Err(error) => {
                 tracing::warn!(target: "app::hotkey", %error,
-                    "grab_key 注册失败（热键停用；组合被他客户端持有或主键不可达）");
+                    "X11 grab_key failed; global hotkeys disabled");
                 None
             }
         }
@@ -621,6 +630,23 @@ mod tests {
         assert_eq!(
             route_slave(HotkeyId::Pause, &running(true)),
             HotkeyAction::SetPaused { paused: false }
+        );
+        assert_eq!(
+            route_slave(HotkeyId::ReceiveFiles, &running(false)),
+            HotkeyAction::TransferFiles
+        );
+        assert!(matches!(
+            route_slave(HotkeyId::ReceiveFiles, &running(true)),
+            HotkeyAction::None(_)
+        ));
+        assert_eq!(
+            route_host(
+                HotkeyId::ReceiveFiles,
+                &running(false),
+                ControlDir::None,
+                &ONLINE_PEERS_M4
+            ),
+            HotkeyAction::TransferFiles
         );
         for id in [HotkeyId::Next, HotkeyId::Prev, HotkeyId::BackToHost] {
             assert!(

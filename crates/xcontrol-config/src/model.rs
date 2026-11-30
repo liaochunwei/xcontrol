@@ -51,6 +51,8 @@ pub const DEFAULT_HOTKEY_PREV: &str = "Ctrl+Alt+Left";
 pub const DEFAULT_HOTKEY_BACK_TO_HOST: &str = "Ctrl+Alt+Home";
 /// 暂停/恢复（`Ctrl+Alt+P`）。
 pub const DEFAULT_HOTKEY_PAUSE: &str = "Ctrl+Alt+P";
+/// 接收文件（`Ctrl+Alt+V`；拉取对端已复制的文件清单到当前活跃端）。
+pub const DEFAULT_HOTKEY_RECEIVE_FILES: &str = "Ctrl+Alt+V";
 
 /// 日志级别（NFR-8，docs/01 §5 `[general].log_level`）。
 ///
@@ -467,6 +469,10 @@ pub struct HotkeysConfig {
     /// 暂停/恢复（默认 [`DEFAULT_HOTKEY_PAUSE`]）。
     #[serde(default = "default_hotkey_pause")]
     pub pause: String,
+    /// 接收文件（默认 [`DEFAULT_HOTKEY_RECEIVE_FILES`]；主控/工作机两端可用，
+    /// 主控受控中自动转发到当前受控工作机触发拉取）。
+    #[serde(default = "default_hotkey_receive_files")]
+    pub receive_files: String,
     /// Wayland 手势回退开关（docs/05 §5 优先级 3、docs/06 §4"Wayland 回退手势
     /// 开关"）：GlobalShortcuts portal 不可用时的边缘双击/角落悬停检测。
     /// 默认关——portal 热键可用时手势是多余触发面（误触风险）；11-19-m5-wayland。
@@ -481,6 +487,7 @@ impl Default for HotkeysConfig {
             prev: DEFAULT_HOTKEY_PREV.to_owned(),
             back_to_host: DEFAULT_HOTKEY_BACK_TO_HOST.to_owned(),
             pause: DEFAULT_HOTKEY_PAUSE.to_owned(),
+            receive_files: DEFAULT_HOTKEY_RECEIVE_FILES.to_owned(),
             gesture_fallback: false,
         }
     }
@@ -500,6 +507,10 @@ fn default_hotkey_back_to_host() -> String {
 
 fn default_hotkey_pause() -> String {
     DEFAULT_HOTKEY_PAUSE.to_owned()
+}
+
+fn default_hotkey_receive_files() -> String {
+    DEFAULT_HOTKEY_RECEIVE_FILES.to_owned()
 }
 
 /// `[file_transfer]` 配置节（FR-7.3，docs/02 §4.6 / docs/07 §9）。
@@ -779,6 +790,7 @@ formats = ["text", "image", "html"]
                 prev: "Ctrl+Alt+Left".to_owned(),
                 back_to_host: "Ctrl+Alt+Home".to_owned(),
                 pause: "Ctrl+Alt+P".to_owned(),
+                receive_files: "Ctrl+Alt+V".to_owned(),
                 gesture_fallback: false,
             },
             clipboard: ClipboardConfig {

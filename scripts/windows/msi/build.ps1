@@ -20,7 +20,7 @@
 
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
+$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..\..")
 Set-Location $RepoRoot
 
 # 1) workspace 版本（[workspace.package] version，与 deb/dmg 脚本同一事实源）。
@@ -57,6 +57,7 @@ if ($LASTEXITCODE -ne 0) { throw "candle 失败" }
 Write-Host "==> light（链接出 MSI，内嵌 cab）"
 light -out "$MsiDir\XControl-$Version-x64.msi" `
     -ext WixUIExtension `
+    -ext WixUtilExtension `
     "$MsiDir\xcontrol.wixobj"
 if ($LASTEXITCODE -ne 0) { throw "light 失败" }
 

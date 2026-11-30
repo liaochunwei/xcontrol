@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Autostart, AutostartError, desktop_entry, desktop_path};
+use super::{Autostart, AutostartError, DESKTOP_FILE_NAME, desktop_entry, desktop_path};
 
 /// XDG autostart 代理（.desktop 落点注入构造——生产走 [`XdgAgent::current`]）。
 #[derive(Debug, Clone)]
@@ -20,15 +20,20 @@ pub struct XdgAgent {
 }
 
 impl XdgAgent {
-    /// 生产构造：`$HOME/.config/autostart/com.xcontrol.desktop`。
+    /// 生产构造：优先遵循 `$XDG_CONFIG_HOME/autostart/<desktop>`，否则回退
+    /// `$HOME/.config/autostart/<desktop>`。
     #[must_use]
     pub fn current() -> Self {
-        Self {
-            desktop: std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .as_deref()
-                .map(desktop_path),
-        }
+        let desktop = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|dir| PathBuf::from(dir).join("autostart").join(DESKTOP_FILE_NAME))
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .as_deref()
+                    .map(desktop_path)
+            });
+        Self { desktop }
     }
 
     /// 注入构造（测试/诊断：任意 .desktop 路径）。

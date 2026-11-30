@@ -14,8 +14,7 @@ xcontrol-tray    → xcontrol-i18n, gpui-tray, gpui-kit（`gpui` feature 门控�
                    FR-6.5 菜单/状态头/tooltip 文案表，零依赖）
 xcontrol-app     → xcontrol-i18n（FR-6.5 UI 层文案；启动读 config [general].language、RuntimeConfigUpdate 消费点
                    set_language 热切——与 log_level 同点，docs/06 §4.1）
-xcontrol-i18n    → （零依赖；tr/trf 静态文案表 zh-CN/en，parity 测试钉两表一致；UI 层专用——错误 Display/
-                   tracing/CLI 输出 v1 中文单语）
+xcontrol-i18n    → （零依赖；tr/trf 静态文案表 zh-CN/en，parity 测试钉两表一致；UI/托盘专用——运行时 tracing 日志自 2026-11-30 起统一为简洁结构化英文）
 xcontrol-proto   → 仅 serde/postcard 等序列化依赖
 xcontrol-core    → xcontrol-proto, xcontrol-config（无 IO、无平台 API）
 ```
@@ -23,7 +22,7 @@ xcontrol-core    → xcontrol-proto, xcontrol-config（无 IO、无平台 API）
 ## 红线
 
 1. **`xcontrol-proto` 与 `xcontrol-core` 禁止**：平台 API（CGEvent/win32/x11/wayland）、文件/网络 I/O、tokio 运行时依赖。它们必须能在普通 `cargo test` 全量跑。
-2. **平台代码只出现在 feature 门控模块**：`#[cfg(feature = "macos|windows|x11|wayland")]`；公共代码（trait 定义、类型）中禁止 `#[cfg(target_os)]` 判断。平台模块命名固定：`platform/{macos,windows,x11,wayland}.rs`。
+2. **平台代码只出现在 feature 门控模块**：`#[cfg(feature = "macos|windows|x11|wayland")]`；公共代码（trait 定义、类型）中禁止 `#[cfg(target_os)]` 判断。平台模块命名固定：`platform/{macos,windows,x11}.rs` 与 `platform/wayland/`（或 `wayland.rs`）。大模块按职责拆为子模块目录（`xcontrol-core::session/`、`xcontrol-app::session_rt/`、`xcontrol-input::platform::wayland/`），对外 re-export 保持零破坏。
 3. **async 边界**：tokio 只用于网络/发现/剪贴板流；平台输入层（回调线程）禁止 async，经 `tokio::sync::mpsc` 桥接。
 4. **UI 是纯投影**：xcontrol-app 只读 `AppState` 快照流 + 发命令（CoreHandle），禁止直接触碰网络/平台层。
 5. **协议变更流程**：docs/02 → 版本号提升 → fixture 更新 → 代码。禁止"先写代码后补文档"。

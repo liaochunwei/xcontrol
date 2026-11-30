@@ -25,7 +25,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Entity, FontWeight, SharedString, Window, div, px};
 use xcontrol_config::{Config, Role};
 
-use super::SettingsView;
+use super::{SettingsView, kit};
 
 /// 向导默认钥匙串条目名（`keychain:xcontrol`——M0 定义的前缀路由默认值，
 /// docs/01 §5 / docs/07 §3.3）。
@@ -147,19 +147,9 @@ impl WizardState {
     }
 }
 
-/// 生成安全码建议（非 CSPRNG——`RandomState` 随机种子混叠时间；正式随机生成
-/// 随 keychain 接线（M5）走系统 keystore。建议码仅提示，用户可编辑）。
+/// 生成 128-bit OS CSPRNG 安全码建议（32 位小写 hex；复用 `xcontrol_net::random_bytes`）。
 fn suggest_code() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut a = RandomState::new().build_hasher();
-    let mut b = RandomState::new().build_hasher();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0_u64, |d| d.as_nanos() as u64);
-    a.write_u64(nanos);
-    b.write_u64(u64::from(std::process::id()));
-    format!("{:016x}{:016x}", a.finish(), b.finish())
+    crate::state::hex(&xcontrol_net::random_bytes::<16>())
 }
 
 /// 向导整体渲染（标题 + 进度 + 步骤内容 + 页脚按钮）。
@@ -171,41 +161,64 @@ pub(super) fn render(
 ) -> gpui_kit::AnyElement {
     let theme = cx.theme().clone();
     let step = wizard.step;
-    let mut column = v_flex()
-        .size_full()
+
+    // 4 步进度指示条。
+    let mut progress_bars = gpui_kit::component::h_flex().w_full().gap_2();
+    for s in WizardStep::ORDER {
+        let filled = s.index() <= step.index();
+        progress_bars =
+            progress_bars.child(div().flex_1().h(px(4.)).rounded_full().bg(if filled {
+                theme.primary
+            } else {
+                theme.secondary
+            }));
+    }
+
+    let mut card = kit::card(&theme)
+        .max_w(px(580.))
         .p_6()
         .gap_4()
-        .bg(theme.background)
-        .text_color(theme.foreground)
-        // 稳定容器 id（每步一个 AX 容器，docs/design.md「每步 AX 容器」）。
+        .child(progress_bars)
+        // 稳定容器 id（每步一个 AX 容器）。
         .child(
-            div()
-                .id(step.id())
-                .child(SharedString::from(step.title()))
-                .text_size(px(20.))
-                .font_weight(FontWeight::MEDIUM),
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .id(step.id())
+                        .child(SharedString::from(step.title()))
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(
+                    div()
+                        .child(SharedString::from(xcontrol_i18n::trf(
+                            "wizard.progress",
+                            &[("n", &(step.index() + 1).to_string())],
+                        )))
+                        .text_size(px(12.))
+                        .text_color(theme.muted_foreground),
+                ),
         )
-        .child(
-            div()
-                .child(SharedString::from(xcontrol_i18n::trf(
-                    "wizard.progress",
-                    &[("n", &(step.index() + 1).to_string())],
-                )))
-                .text_size(px(12.))
-                .text_color(theme.muted_foreground),
-        );
-
-    column = column.child(match step {
-        WizardStep::Role => render_role_step(wizard, cx),
-        WizardStep::Code => render_code_step(wizard, cx),
-        WizardStep::Network => render_network_step(wizard, cx),
-        WizardStep::Permissions => render_permissions_step(cx),
-    });
+        .child(kit::divider(&theme))
+        .child(match step {
+            WizardStep::Role => render_role_step(wizard, cx),
+            WizardStep::Code => render_code_step(wizard, cx),
+            WizardStep::Network => render_network_step(wizard, cx),
+            WizardStep::Permissions => render_permissions_step(cx),
+        });
 
     if let Some(error) = &wizard.error {
-        column = column.child(
+        card = card.child(
             div()
                 .id("wizard-error")
+                .w_full()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .bg(theme.danger.opacity(0.12))
+                .border_1()
+                .border_color(theme.danger.opacity(0.4))
                 .child(SharedString::from(error.clone()))
                 .text_size(px(12.))
                 .text_color(theme.danger),
@@ -213,17 +226,14 @@ pub(super) fn render(
     }
 
     // 页脚：跳过（CLI 用户）| 上一步 | 下一步/完成。
-    let mut footer = gpui_kit::component::h_flex().justify_between();
+    let mut footer = gpui_kit::component::h_flex().w_full().justify_between();
     footer = footer.child(
         Button::new("wizard-skip")
             .label(xcontrol_i18n::tr("wizard.skip"))
             .ghost()
             .on_click(cx.listener(|view, _ev, _window, cx| {
-                tracing::info!(target: "app::ui",
-                    "向导被跳过（CLI 用户）：收取向导，运行时保持等待相（设置改动可唤醒）");
+                tracing::info!(target: "app::ui", "wizard skipped");
                 view.wizard = None;
-                // 向导流终结（11-18-m4-ui check 修复）：窗口重建不再复现向导；
-                // 运行时保持等待相（状态页待命提示可见）。
                 cx.set_global(super::WizardFlowDone(super::WizardFlowOutcome::Skipped));
                 view.notify_text(xcontrol_i18n::tr("wizard.skipped_notice"), false);
                 cx.notify();
@@ -240,7 +250,7 @@ pub(super) fn render(
                     };
                     wizard.step = WizardStep::ORDER[wizard.step.index() - 1];
                     wizard.error = None;
-                    tracing::info!(target: "app::ui", step = wizard.step.title(), "向导步骤回退（上一步）");
+                    tracing::debug!(target: "app::ui", step = wizard.step.title(), "wizard previous step");
                     cx.notify();
                 })),
         );
@@ -256,16 +266,12 @@ pub(super) fn render(
                     };
                     match complete(view, &wizard, window, cx) {
                         Ok(()) => {
-                            // 向导流终结（11-18-m4-ui check 修复）：窗口重建不再
-                            // 复现向导（运行时已唤醒，重建窗口落设置页）。
                             cx.set_global(super::WizardFlowDone(
                                 super::WizardFlowOutcome::Completed,
                             ));
-                            tracing::info!(target: "app::ui",
-                                "向导完成：config 已写入并下发运行时（FR-6.3 全程无命令行）");
+                            tracing::info!(target: "app::ui", "wizard completed");
                         }
                         Err(error) => {
-                            // 失败回填向导（就地提示，状态保留可重试）。
                             view.wizard = Some(wizard);
                             if let Some(wizard) = view.wizard.as_mut() {
                                 wizard.error = Some(error);
@@ -285,21 +291,29 @@ pub(super) fn render(
                         return;
                     };
                     if let Err(error) = validate_step(wizard, cx) {
-                        tracing::info!(target: "app::ui", step = wizard.step.title(), "{error}");
+                        tracing::debug!(target: "app::ui", step = wizard.step.title(), "{error}");
                         wizard.error = Some(error);
                     } else {
                         wizard.error = None;
                         wizard.step = WizardStep::ORDER[wizard.step.index() + 1];
-                        tracing::info!(target: "app::ui", step = wizard.step.title(),
-                            "向导步骤推进（下一步）");
+                        tracing::debug!(target: "app::ui", step = wizard.step.title(), "wizard next step");
                     }
                     cx.notify();
                 })),
         );
     }
     footer = footer.child(actions);
-    column = column.child(footer);
-    column.into_any_element()
+    card = card.child(kit::divider(&theme)).child(footer);
+
+    v_flex()
+        .size_full()
+        .p_6()
+        .items_center()
+        .justify_center()
+        .bg(theme.background)
+        .text_color(theme.foreground)
+        .child(card)
+        .into_any_element()
 }
 
 /// 步骤 1：角色选择（FR-1.1）。
@@ -333,7 +347,7 @@ fn render_role_step(wizard: &WizardState, cx: &mut Context<SettingsView>) -> gpu
                         .on_click(cx.listener(|view: &mut SettingsView, _ev, _window, cx| {
                             if let Some(wizard) = view.wizard.as_mut() {
                                 wizard.role = Role::Host;
-                                tracing::info!(target: "app::ui", "向导角色选择：主控（Host）");
+                                tracing::debug!(target: "app::ui", "wizard selected Host role");
                             }
                             cx.notify();
                         })),
@@ -352,7 +366,7 @@ fn render_role_step(wizard: &WizardState, cx: &mut Context<SettingsView>) -> gpu
                         .on_click(cx.listener(|view: &mut SettingsView, _ev, _window, cx| {
                             if let Some(wizard) = view.wizard.as_mut() {
                                 wizard.role = Role::Client;
-                                tracing::info!(target: "app::ui", "向导角色选择：从机（Client）");
+                                tracing::debug!(target: "app::ui", "wizard selected Client role");
                             }
                             cx.notify();
                         })),
@@ -405,8 +419,8 @@ fn render_code_step(wizard: &WizardState, cx: &mut Context<SettingsView>) -> gpu
                             state.update(cx, |state, cx| {
                                 state.set_value(suggestion, window, cx);
                             });
-                            tracing::info!(target: "app::ui", chars,
-                                "向导安全码：已填入生成建议（非 CSPRNG，可编辑）");
+                            tracing::debug!(target: "app::ui", chars,
+                                "wizard generated suggested security code");
                             cx.notify();
                         })),
                 ),
@@ -517,8 +531,8 @@ fn render_permissions_step_macos(cx: &mut Context<SettingsView>) -> gpui_kit::An
                             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
                             .spawn();
                         match opened {
-                            Ok(_) => tracing::info!(target: "app::ui", "已打开系统设置（辅助功能面板）"),
-                            Err(error) => tracing::warn!(target: "app::ui", %error, "打开系统设置失败"),
+                            Ok(_) => tracing::debug!(target: "app::ui", "opened macOS Accessibility settings"),
+                            Err(error) => tracing::warn!(target: "app::ui", %error, "failed to open macOS Accessibility settings"),
                         }
                     }),
             )
@@ -528,8 +542,8 @@ fn render_permissions_step_macos(cx: &mut Context<SettingsView>) -> gpui_kit::An
                     .ghost()
                     .on_click(cx.listener(|_view: &mut SettingsView, _ev, _window, cx| {
                         let status = xcontrol_input::check_accessibility(false);
-                        tracing::info!(target: "app::ui", granted = status.is_granted(),
-                            "辅助功能状态重新检测");
+                        tracing::debug!(target: "app::ui", granted = status.is_granted(),
+                            "rechecked Accessibility permission");
                         cx.notify();
                     })),
             ),
@@ -628,8 +642,8 @@ fn complete(
         .ok_or_else(|| xcontrol_i18n::tr("wizard.err_data_dir").to_owned())?;
     let (security_code_ref, store): (String, Box<dyn xcontrol_config::SecretStore>) =
         if keychain_available(WIZARD_KEYCHAIN_NAME) {
-            tracing::info!(target: "app::ui", name = WIZARD_KEYCHAIN_NAME,
-                "向导：钥匙串可用，安全码默认存入 OS 钥匙串（docs/07 §3.3）");
+            tracing::debug!(target: "app::ui", name = WIZARD_KEYCHAIN_NAME,
+                "wizard stored security code in keychain");
             (
                 xcontrol_config::SecretRef::Keychain {
                     name: WIZARD_KEYCHAIN_NAME.to_owned(),
@@ -640,8 +654,8 @@ fn complete(
                 )),
             )
         } else {
-            tracing::info!(target: "app::ui",
-                "向导：钥匙串不可用，安全码回退 file 0600（docs/07 §3.3）");
+            tracing::debug!(target: "app::ui",
+                "wizard stored security code in 0600 file");
             (
                 xcontrol_config::SecretRef::File {
                     path: std::path::PathBuf::from(xcontrol_config::DEFAULT_SECRET_FILE_RELATIVE),
@@ -685,7 +699,7 @@ fn complete(
     tracing::info!(target: "app::ui", path = %path.display(), role = ?config.role,
         port, cidrs = ?config.net.cidrs, allowlist = ?config.net.allowlist,
         ref = %config.security_code_ref,
-        "向导完成：config 已落盘（安全码已按可用性入钥匙串或 file 0600），下发运行时");
+        "wizard saved config and notified runtime");
     view.core
         .send(super::CoreCommand::RuntimeConfigUpdate(Box::new(
             config.clone(),
@@ -693,8 +707,8 @@ fn complete(
     if !view.runtime_pending {
         let current = view.bus.current().role;
         if current != config.role {
-            tracing::info!(target: "app::ui", from = ?current, to = ?config.role,
-                "非等待相完成向导：角色与运行时不一致，补发 SwitchRole");
+            tracing::debug!(target: "app::ui", from = ?current, to = ?config.role,
+                "wizard role differs from active runtime; sending SwitchRole");
             view.core.send(super::CoreCommand::SwitchRole);
         }
     }

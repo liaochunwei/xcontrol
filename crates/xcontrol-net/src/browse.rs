@@ -95,10 +95,13 @@ pub struct Candidate {
 }
 
 impl Candidate {
-    /// beacon → 候选（addr = 报文源 IP + beacon.port；port 0 = 畸形通告过滤）。
+    /// beacon → 候选（addr = 报文源 IP + beacon.port；port 0 或协议大版本不匹配过滤）。
     #[must_use]
     pub fn from_beacon(beacon: Beacon, source_ip: IpAddr, source: CandidateSource) -> Option<Self> {
         if beacon.port == 0 {
+            return None;
+        }
+        if beacon.proto != u16::from(xcontrol_proto::PROTO_MAJOR) {
             return None;
         }
         Some(Self {
@@ -197,8 +200,16 @@ impl Browser {
     /// 一轮完整扫描（docs/02 §2.2）。恒成功返回候选列表（可能为空）——
     /// 单层失败降级为空产出，不中断调用方的重连循环（规则 4）。
     pub async fn scan_once(&self) -> Vec<Candidate> {
-        // ① 被动 beacon 监听（后台起，②③ 期间并行收割）。
-        let listener = self.spawn_beacon_listener();
+        // ① 被动 beacon 监听（后台起，②③ 期间并行收割；Drop 守卫防 scan_once 被取消时泄漏监听任务）。
+        struct AbortOnDrop(JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let listener = self
+            .spawn_beacon_listener()
+            .map(|(port, rx, task)| (port, rx, AbortOnDrop(task)));
 
         // ② mDNS browse（docs/02 §2.2 第 1 层；自有收集窗）。
         let mut candidates = if self.opts.mdns {
@@ -216,7 +227,7 @@ impl Browser {
                 Err(_) => { /* 探测层降级（规则 4）：跳到 beacon 收割 */ }
             }
         }
-        if let Some((_, mut rx, task)) = listener {
+        if let Some((_, mut rx, _guard)) = listener {
             let window = self.opts.probe_window;
             let _ = tokio::time::timeout(window, async {
                 while let Some(candidate) = rx.recv().await {
@@ -224,7 +235,6 @@ impl Browser {
                 }
             })
             .await;
-            task.abort();
         }
 
         // ④ 兜底 TCP connect（第 3 层，默认关；跳过已有候选地址）。
@@ -253,7 +263,8 @@ impl Browser {
             let mut buf = [0u8; 512];
             loop {
                 let Ok((n, src)) = socket.recv_from(&mut buf).await else {
-                    continue; // 瞬时错误
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue; // 持续错误退避防空转
                 };
                 if let Some(candidate) = Beacon::decode(&buf[..n]).and_then(|beacon| {
                     Candidate::from_beacon(beacon, src.ip(), CandidateSource::Beacon)
@@ -302,7 +313,7 @@ impl Browser {
     /// UDP 并发探测（docs/02 §2.2 第 2 层）：CIDR 展开 → `Semaphore`(128)
     /// 门控发送 `XCP1?` → [`PROBE_WINDOW`] 收集应答（1s 硬帽）→ beacon 候选。
     async fn probe_cidrs(&self, socket: Arc<tokio::net::UdpSocket>) -> Vec<Candidate> {
-        let targets = self.probe_targets();
+        let targets = self.probe_targets_async().await;
         if targets.is_empty() {
             return Vec::new();
         }
@@ -324,18 +335,44 @@ impl Browser {
         let mut out = Vec::new();
         let mut buf = [0u8; 512];
         while out.len() < discovery::PROBE_TARGET_CAP {
-            let received = tokio::time::timeout_at(window_end, socket.recv_from(&mut buf)).await;
-            let Ok(Ok((n, src))) = received else {
-                break; // 窗到或瞬时收包错误（ICMP 拒绝等）
-            };
-            if let Some(candidate) = Beacon::decode(&buf[..n])
-                .and_then(|beacon| Candidate::from_beacon(beacon, src.ip(), CandidateSource::Probe))
-            {
-                out.push(candidate);
+            match tokio::time::timeout_at(window_end, socket.recv_from(&mut buf)).await {
+                Err(_elapsed) => break, // 窗口到期
+                Ok(Err(_)) => continue, // ICMP Port Unreachable 等单包瞬态错误继续收其余主机
+                Ok(Ok((n, src))) => {
+                    if let Some(candidate) = Beacon::decode(&buf[..n]).and_then(|beacon| {
+                        Candidate::from_beacon(beacon, src.ip(), CandidateSource::Probe)
+                    }) {
+                        out.push(candidate);
+                    }
+                }
             }
         }
         for task in send_tasks {
             task.abort(); // 窗到即收：滞留发送任务回收（permit 自动归还）
+        }
+        out
+    }
+
+    /// 异步版目标展开：需要调用阻塞 `get_if_addrs` 时自动卸到 blocking 线程池。
+    async fn probe_targets_async(&self) -> Vec<Ipv4Addr> {
+        if !self.opts.cidrs.is_empty() {
+            return self.probe_targets();
+        }
+        let allowlist = self.opts.allowlist.clone();
+        let cidrs = tokio::task::spawn_blocking(move || discovery::auto_cidrs(&allowlist))
+            .await
+            .unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for cidr in cidrs {
+            for host in discovery::cidr_hosts(cidr) {
+                if out.len() >= discovery::PROBE_TARGET_CAP {
+                    return out;
+                }
+                if seen.insert(host) {
+                    out.push(host);
+                }
+            }
         }
         out
     }
@@ -374,7 +411,7 @@ impl Browser {
         let overall_end = tokio::time::Instant::now() + SCAN_DEADLINE + TCP_PROBE_TIMEOUT;
         let semaphore = Arc::new(Semaphore::new(self.opts.max_concurrent));
         let mut tasks = Vec::new();
-        for ip in self.probe_targets() {
+        for ip in self.probe_targets_async().await {
             let dst = SocketAddr::from((IpAddr::V4(ip), self.opts.discovery_port));
             if skip.contains(&dst) {
                 continue;
@@ -389,22 +426,36 @@ impl Browser {
             }));
         }
         let mut out = Vec::new();
-        for task in tasks {
+        let mut iter = tasks.into_iter();
+        for task in iter.by_ref() {
             match tokio::time::timeout_at(overall_end, task).await {
                 Ok(Ok(candidate)) => out.extend(candidate),
-                _ => { /* 窗到/任务异常：跳过剩余 */ }
+                _ => { /* 窗到/任务异常 */ }
             }
             if tokio::time::Instant::now() >= overall_end {
                 break;
             }
         }
+        for remaining in iter {
+            remaining.abort();
+        }
         out
     }
 }
 
-/// mDNS 解析结果 → 候选（TXT `id` 必须是 32 位 hex 实例 UUID——id 是去重键
-/// 与 PSK 盐输入，缺/坏 → 跳过；端口 0 过滤；`name` 缺省空串）。
+/// mDNS 解析结果 → 候选（TXT `id` 必须是 32 位 hex 实例 UUID，`proto` 主版本需匹配；
+/// 端口 0 过滤；`name` 缺省空串）。
 fn candidate_from_mdns(info: &mdns_sd::ResolvedService) -> Option<Candidate> {
+    if let Some(proto) = info.get_property_val_str("proto") {
+        let major_ok = proto
+            .split('.')
+            .next()
+            .and_then(|s| s.parse::<u8>().ok())
+            .is_some_and(|m| m == xcontrol_proto::PROTO_MAJOR);
+        if !major_ok {
+            return None;
+        }
+    }
     let id_hex = info.get_property_val_str("id")?;
     let instance_id = parse_hex16(id_hex)?;
     let port = info.get_port();

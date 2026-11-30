@@ -192,11 +192,9 @@ pub async fn serve(opts: ServerOptions, psk: &[u8; 32]) -> Result<Server, NetErr
     let throttle = Arc::new(Mutex::new(HandshakeThrottle::<IpAddr>::with_config(
         opts.throttle,
     )));
-    // 白名单解析（FR-5.4）：启动期一次（serve 期配置变更由上层重建运行时）。
-    // 非法条目跳过——配置校验（xcontrol-config validate）应已拦截，此处防御
-    // 不中断主控启动（error-handling.md 规则 4）；net 层零日志依赖（M1 先例），
-    // 非法条目的用户可见面由 app 侧装配前的配置校验承担。全部非法 = 空
-    // 解析表 = 不启用（与空配置同语义，不会"全部拒绝"）。
+    // 白名单解析（FR-5.4）：配置非空即启用白名单（fail-closed：若全部条目解析失败，
+    // `allowlist_enabled = true` 且 `allowlist = []` → 拒绝所有来源，防止误配置变成全放行）。
+    let allowlist_enabled = !opts.allowlist.is_empty();
     let allowlist: Vec<(std::net::Ipv4Addr, u8)> = opts
         .allowlist
         .iter()
@@ -206,6 +204,7 @@ pub async fn serve(opts: ServerOptions, psk: &[u8; 32]) -> Result<Server, NetErr
         listener,
         *psk,
         throttle,
+        allowlist_enabled,
         allowlist,
         tx,
         failure_tx.clone(),
@@ -218,17 +217,22 @@ pub async fn serve(opts: ServerOptions, psk: &[u8; 32]) -> Result<Server, NetErr
     })
 }
 
-/// accept 循环：白名单门（FR-5.4）→ 限速门（触握手前）→ 每连接一个握手任务。
+/// 全局并发握手任务上限（docs/07 §6：连接数上限默认 16，防止静默 5s 连接泛洪耗尽 FD/任务）。
+const MAX_CONCURRENT_HANDSHAKES: usize = 16;
+
+/// accept 循环：白名单门（FR-5.4）→ 全局并发门 → 限速/单 IP 并发门 → 每连接一个握手任务。
 ///
 /// 交付通道关闭（[`Server`] 已 drop）后停止 accept。
 async fn accept_loop(
     listener: TcpListener,
     psk: [u8; 32],
     throttle: Arc<Mutex<HandshakeThrottle<IpAddr>>>,
+    allowlist_enabled: bool,
     allowlist: Vec<(std::net::Ipv4Addr, u8)>,
     tx: mpsc::Sender<Connection>,
     failures: broadcast::Sender<HandshakeFailure>,
 ) {
+    let handshake_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
     loop {
         if tx.is_closed() {
             return; // 服务已被调用方停止
@@ -245,26 +249,31 @@ async fn accept_loop(
         // 白名单门（FR-5.4，docs/07 §6）：**握手前**的本地策略拒绝——对端只见
         // 断开（与限速门同面，无任何协议反馈）；不进握手、不计握手限速
         // （策略拒绝不是握手失败，退避语义只针对错码爆破）。空白名单 = 不启用。
-        if !ip_allowed(peer.ip(), &allowlist) {
+        if !ip_allowed(peer.ip(), allowlist_enabled, &allowlist) {
             drop(stream); // 立即断开
-            // 观测面通知（app 顶层日志落点）：reason = NotInAllowlist；无订阅者
-            // send 失败即忽略（限速门/握手路径同形）。
             let _ = failures.send(HandshakeFailure {
                 peer,
                 reason: HandshakeFailureReason::NotInAllowlist,
             });
             continue;
         }
-        // 主控侧限速（docs/02 §3.2：per-来源 IP，5 失败 → 指数退避）。判定在
-        // 握手**前**——被限速对端只见连接不建立，无任何协议反馈（无部分匹配 oracle）。
+        // 全局并发握手上限（非阻塞抢占：满载即丢弃，防 5s 慢连接耗尽资源）。
+        let Ok(permit) = Arc::clone(&handshake_sem).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        // 主控侧限速 + 单 IP 并发握手准入（docs/02 §3.2）：防并发爆破绕过失败计数。
         if !matches!(
-            lock_throttle(&throttle).admit(&peer.ip(), Instant::now()),
+            lock_throttle(&throttle).try_begin_handshake(peer.ip(), Instant::now()),
             Admission::Allowed
         ) {
+            drop(permit);
             drop(stream); // 直接断开
             continue;
         }
         if prepare_stream(&stream).is_err() {
+            lock_throttle(&throttle).end_handshake(&peer.ip());
+            drop(permit);
             drop(stream); // NODELAY 设置失败 = 流异常，不进入握手
             continue;
         }
@@ -275,22 +284,26 @@ async fn accept_loop(
             Arc::clone(&throttle),
             tx.clone(),
             failures.clone(),
+            permit,
         ));
     }
 }
 
-/// 白名单匹配谓词（FR-5.4）：空表 = 不启用（放行）；非空 = 来源 IP 必须落在
-/// 至少一条 CIDR 内。IPv6 来源在启用白名单时一律拒绝（白名单当前仅 IPv4，
-/// [`crate::discovery::parse_cidr`] 语义；发现层 beacon 同面）。
-fn ip_allowed(ip: IpAddr, allowlist: &[(std::net::Ipv4Addr, u8)]) -> bool {
-    if allowlist.is_empty() {
+/// 白名单匹配谓词（FR-5.4）：未启用 = 放行；启用 = 来源 IP 必须落在至少一条 CIDR 内
+/// （兼容双栈 socket 下的 IPv4-mapped IPv6 `::ffff:a.b.c.d`）。
+fn ip_allowed(ip: IpAddr, enabled: bool, allowlist: &[(std::net::Ipv4Addr, u8)]) -> bool {
+    if !enabled {
         return true;
     }
     match ip {
         IpAddr::V4(v4) => allowlist
             .iter()
             .any(|cidr| crate::discovery::cidr_contains(*cidr, v4)),
-        IpAddr::V6(_) => false,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| {
+            allowlist
+                .iter()
+                .any(|cidr| crate::discovery::cidr_contains(*cidr, v4))
+        }),
     }
 }
 
@@ -303,7 +316,21 @@ async fn handle_incoming(
     throttle: Arc<Mutex<HandshakeThrottle<IpAddr>>>,
     tx: mpsc::Sender<Connection>,
     failures: broadcast::Sender<HandshakeFailure>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
+    struct InflightGuard {
+        throttle: Arc<Mutex<HandshakeThrottle<IpAddr>>>,
+        ip: IpAddr,
+    }
+    impl Drop for InflightGuard {
+        fn drop(&mut self) {
+            lock_throttle(&self.throttle).end_handshake(&self.ip);
+        }
+    }
+    let _inflight = InflightGuard {
+        throttle: Arc::clone(&throttle),
+        ip: peer.ip(),
+    };
     let outcome = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         NoiseHandshake::run_async(&mut stream, HandshakeRole::Responder, &psk),
@@ -826,9 +853,17 @@ mod tests {
     /// ——新连接将握手成功），退避期满后恢复。
     #[tokio::test]
     async fn server_rate_limit_accumulates_across_connections_per_ip() {
+        // 退避窗口取 400ms：覆盖 Windows VM 15.6ms 定时器粒度与并行测试 CPU 调度抖动，
+        // 避免第 5 次失败后尚未发起第 6 次连接时 50ms 窗口即已过期。
+        let server_throttle = ThrottleConfig {
+            max_failures: 5,
+            base_backoff: Duration::from_millis(400),
+            max_backoff: Duration::from_millis(800),
+            min_interval: Duration::from_millis(1),
+        };
         let opts = ServerOptions {
             bind: "127.0.0.1:0".parse().expect("常量地址"),
-            throttle: fast_throttle_config(),
+            throttle: server_throttle,
             allowlist: Vec::new(),
         };
         let mut server = must(
@@ -840,7 +875,7 @@ mod tests {
         // ① 5 条垃圾握手：真实 TCP + 48B 垃圾 msg1（帧封装合法、AEAD 必败）
         //    → responder 逐次 record_failure（键 = 来源 IP）。间隔 > min_interval，
         //    规避 Cooldown 干扰（每条连接都必须真实计入）。
-        for _ in 0..5_u32 {
+        for attempt in 0..5_u32 {
             let mut raw = tokio::net::TcpStream::connect(addr)
                 .await
                 .expect("垃圾连接");
@@ -859,7 +894,9 @@ mod tests {
                 matches!(response, Ok(0) | Err(_)),
                 "垃圾握手必须被断开（无 msg2 回包）：{response:?}"
             );
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            if attempt < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
 
         // ② 同 IP 新连接（新源端口）+ **正确**安全码：退避期内必须在握手前被
@@ -872,13 +909,13 @@ mod tests {
         );
         // 服务端无交付（连接未进握手即被断开）。
         let nothing =
-            tokio::time::timeout(Duration::from_millis(200), server.next_connection()).await;
+            tokio::time::timeout(Duration::from_millis(150), server.next_connection()).await;
         assert!(nothing.is_err(), "被服务端限速拒绝的连接不得交付");
 
-        // ③ 退避期满（fast 配置第 5 次失败 = base 50ms；取 200ms 裕量覆盖调度
-        //    抖动）→ 正确安全码恢复全链路：服务未被永久污染（窗口语义只在
+        // ③ 退避期满（第 5 次失败 = base 400ms；连同上方 150ms 等待，额外等 350ms
+        //    覆盖调度抖动）→ 正确安全码恢复全链路：服务未被永久污染（窗口语义只在
         //    退避窗内生效，docs/02 §3.2 指数退避有界）。
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
         let mut recovered = HandshakeThrottle::<SocketAddr>::with_config(fast_throttle_config());
         let client = must(
             "退避期满恢复握手",

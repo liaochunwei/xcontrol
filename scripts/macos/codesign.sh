@@ -32,13 +32,13 @@ PROFILE="${1:-release}"
 
 case "$PROFILE" in
     release)
-        echo "==> cargo build --release -p xcontrol-app"
-        cargo build --release -p xcontrol-app
+        echo "==> cargo build --release -p xcontrol-app --features macos"
+        cargo build --release -p xcontrol-app --features macos
         BIN="target/release/xcontrol-app"
         ;;
     debug)
-        echo "==> cargo build -p xcontrol-app（debug）"
-        cargo build -p xcontrol-app
+        echo "==> cargo build -p xcontrol-app --features macos（debug）"
+        cargo build -p xcontrol-app --features macos
         BIN="target/debug/xcontrol-app"
         ;;
     *)

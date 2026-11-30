@@ -49,9 +49,8 @@ pub fn icon(kind: IconKind) -> gpui_tray::Result<Icon> {
     };
     let builder = Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE);
     // macOS Template Image：alpha 即形状，深浅色菜单栏自动适配（docs/06 §5.1）。
-    // （cfg(target_os) 胶水先例：xcontrol-app ui/mod.rs 的 on_reopen 同形——
-    // 渲染呈现细节，不涉平台 API 依赖。）
-    #[cfg(target_os = "macos")]
+    // 按 AGENTS.md 红线 2 使用 feature 门控而非 target_os。
+    #[cfg(feature = "macos")]
     let builder = builder.scale_factor(2.0).template(true);
     builder.build()
 }

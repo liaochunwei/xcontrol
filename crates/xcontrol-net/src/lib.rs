@@ -62,7 +62,7 @@ pub use announce::{Announcer, AnnouncerOptions, BEACON_PERIOD_PAIRED, BEACON_PER
 pub use browse::{Browser, BrowserOptions, Candidate, CandidateSource};
 pub use error::NetError;
 pub use noise::{HandshakeDeadline, HandshakeRole, NoiseHandshake, SecureTransport};
-pub use psk::{PskCache, derive_psk, derive_salt};
+pub use psk::{PskCache, derive_psk, derive_salt, random_bytes};
 pub use reconnect::{ReconnectConfig, ReconnectPlanner};
 pub use serve::{Connection, HandshakeFailure, HandshakeFailureReason, Server, ServerOptions};
 pub use throttle::{Admission, HandshakeThrottle, ThrottleConfig};

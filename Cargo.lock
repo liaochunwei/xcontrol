@@ -9388,13 +9388,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde_json",
- "xcontrol-clipboard",
  "xcontrol-config",
- "xcontrol-core",
- "xcontrol-input",
- "xcontrol-net",
- "xcontrol-proto",
- "xcontrol-tray",
 ]
 
 [[package]]

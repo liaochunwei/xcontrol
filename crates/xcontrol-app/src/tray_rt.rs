@@ -26,6 +26,7 @@
 //! ——窗口路径不因托盘中断）。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::{App, AppContext, Entity, Global};
 use xcontrol_config::Role;
@@ -73,11 +74,15 @@ pub fn install(
     params: &crate::ui::WindowParams,
 ) {
     // 开机自启后端（feature 门控平台实现；无平台 feature 的编译面返回 None
-    // ——菜单勾选态恒 false 且切换动作留痕忽略）。
+    // ——菜单勾选态恒 false 且切换动作留痕忽略）。状态缓存在 AtomicBool，仅初始化
+    // 与切换时触碰 OS/磁盘，避免 200ms 刷新循环在 UI 主线程做 5Hz 磁盘/注册表 I/O。
     let autostart: Option<Arc<dyn Autostart>> = xcontrol_tray::platform_autostart();
     if autostart.is_none() {
-        tracing::warn!(target: "app::tray", "当前编译面无开机自启后端（未启用平台 feature）");
+        tracing::warn!(target: "app::tray", "autostart backend unavailable in this build");
     }
+    let autostart_cached = Arc::new(AtomicBool::new(
+        autostart.as_ref().is_some_and(|b| b.is_enabled()),
+    ));
 
     register_action_handlers(
         cx,
@@ -85,14 +90,15 @@ pub fn install(
         core.clone(),
         logs.clone(),
         params.clone(),
-        autostart.clone(),
+        autostart,
+        Arc::clone(&autostart_cached),
     );
 
     // 快照提供器：菜单构建器与 update 共用（StateBus current 非阻塞纯读）。
     let provider: SnapshotProvider = {
         let bus = Arc::clone(bus);
-        let autostart = autostart.clone();
-        Arc::new(move || to_tray_snapshot(&bus.current(), autostart.as_ref()))
+        let autostart_cached = Arc::clone(&autostart_cached);
+        Arc::new(move || to_tray_snapshot(&bus.current(), autostart_cached.load(Ordering::Acquire)))
     };
 
     match TrayController::build(provider, cx) {
@@ -109,7 +115,7 @@ pub fn install(
                 refresher: refresher.clone(),
             });
             if let Err(error) = controller.update(cx) {
-                tracing::warn!(target: "app::tray", %error, "托盘首次投影失败");
+                tracing::warn!(target: "app::tray", %error, "initial tray projection failed");
             }
             refresher.update(cx, |_refresher, cx| {
                 cx.spawn(async move |refresher, cx| loop {
@@ -124,27 +130,27 @@ pub fn install(
                                 tracing::debug!(target: "app::tray",
                                     tooltip = update.tooltip, badge = update.badge,
                                     icon = update.icon, menu = update.menu,
-                                    "托盘投影已应用");
+                                    "tray projection applied");
                             }
                         }
                         Ok(Err(error)) => {
                             // 托盘已 close / 平台错误：停止刷新（退出路径正常收敛）。
-                            tracing::debug!(target: "app::tray", %error, "托盘刷新终止（已销毁？）");
+                            tracing::debug!(target: "app::tray", %error, "tray refresh stopped");
                             return;
                         }
                         Err(_) => {
-                            tracing::debug!(target: "app::tray", "gpui 应用已退出，托盘刷新循环停止");
+                            tracing::debug!(target: "app::tray", "app exited; stopping tray refresh loop");
                             return;
                         }
                     }
                 })
                 .detach();
             });
-            tracing::info!(target: "app::tray",
-                "托盘已创建（图标 + docs/06 §5.2 固定顺序菜单；快照刷新 {SNAPSHOT_PERIOD:?}）");
+            tracing::debug!(target: "app::tray",
+                "tray icon created");
         }
         Err(error) => {
-            tracing::warn!(target: "app::tray", %error, "托盘创建失败（降级为无托盘运行）");
+            tracing::warn!(target: "app::tray", %error, "failed to create tray icon; continuing without tray");
         }
     }
 }
@@ -159,6 +165,7 @@ fn register_action_handlers(
     logs: LogBuffer,
     params: crate::ui::WindowParams,
     autostart: Option<Arc<dyn Autostart>>,
+    autostart_cached: Arc<AtomicBool>,
 ) {
     // 暂停/恢复共享（FR-2.8）：按当前暂停态取反（菜单标签即目标语义）。
     let (bus_paused, core_paused) = (Arc::clone(&bus), core.clone());
@@ -167,7 +174,7 @@ fn register_action_handlers(
             bus_paused.current().conn,
             ConnState::Running { paused: true }
         );
-        tracing::info!(target: "app::tray", paused, "托盘动作：暂停/恢复共享（FR-2.8）");
+        tracing::debug!(target: "app::tray", paused, "tray action: toggle pause");
         core_paused.send(if paused {
             CoreCommand::Resume
         } else {
@@ -178,7 +185,7 @@ fn register_action_handlers(
     // 切换角色（FR-1.1）：停当前会话 → 角色翻转 → 运行时重建（supervisor）。
     let core_role = core.clone();
     cx.on_action(move |_action: &xcontrol_tray::SwitchRole, _cx: &mut App| {
-        tracing::info!(target: "app::tray", "托盘动作：切换角色（FR-1.1，运行时重建语义）");
+        tracing::debug!(target: "app::tray", "tray action: switch role");
         core_role.send(CoreCommand::SwitchRole);
     });
 
@@ -186,8 +193,8 @@ fn register_action_handlers(
     let core_slave = core.clone();
     cx.on_action(
         move |action: &xcontrol_tray::SwitchToSlave, _cx: &mut App| {
-            tracing::info!(target: "app::tray", target = action.target,
-            "托盘动作：直接切换到在线从机（FR-2.5）");
+            tracing::debug!(target: "app::tray", target = action.target,
+            "tray action: switch to client");
             core_slave.send(CoreCommand::SwitchToSlave {
                 target: action.target,
             });
@@ -199,8 +206,8 @@ fn register_action_handlers(
     // 进程内生效（下次启动回退自动语义，docs/06 §4.1）。
     let core_confirm = core.clone();
     cx.on_action(move |action: &xcontrol_tray::ConfirmHost, _cx: &mut App| {
-        tracing::info!(target: "app::tray", instance_id = %action.instance_id,
-            "托盘动作：确认候选主控（FR-5.5，进程内立即直连）");
+        tracing::debug!(target: "app::tray", instance_id = %action.instance_id,
+            "tray action: confirm host");
         core_confirm.send(CoreCommand::ConfirmHost {
             instance_id: action.instance_id.clone(),
         });
@@ -210,7 +217,7 @@ fn register_action_handlers(
     let core_transfer = core.clone();
     cx.on_action(
         move |_action: &xcontrol_tray::TransferFiles, _cx: &mut App| {
-            tracing::info!(target: "app::tray", "托盘动作：接收文件（FR-7.3，入队拉取）");
+            tracing::debug!(target: "app::tray", "tray action: receive files");
             core_transfer.send(CoreCommand::TransferFiles);
         },
     );
@@ -219,7 +226,7 @@ fn register_action_handlers(
     let core_cancel = core.clone();
     cx.on_action(
         move |_action: &xcontrol_tray::CancelFileTransfer, _cx: &mut App| {
-            tracing::info!(target: "app::tray", "托盘动作：取消文件传输（FR-7.3）");
+            tracing::debug!(target: "app::tray", "tray action: cancel file transfer");
             core_cancel.send(CoreCommand::CancelFileTransfer);
         },
     );
@@ -228,7 +235,7 @@ fn register_action_handlers(
     let core_rescan = core.clone();
     cx.on_action(
         move |_action: &xcontrol_tray::DisconnectRescan, _cx: &mut App| {
-            tracing::info!(target: "app::tray", "托盘动作：断开并重扫");
+            tracing::debug!(target: "app::tray", "tray action: disconnect and rescan");
             core_rescan.send(CoreCommand::Disconnect);
         },
     );
@@ -236,46 +243,53 @@ fn register_action_handlers(
     // 打开设置…：窗口唤起（单窗口语义经 ui::open_main_or_quit 一处维护）；
     // 向导态打开的是向导窗（11-18-m4-ui：无配置时设置未就绪）。
     cx.on_action(move |_action: &xcontrol_tray::OpenSettings, cx: &mut App| {
-        tracing::info!(target: "app::tray", "托盘动作：打开设置窗口");
+        tracing::debug!(target: "app::tray", "tray action: open settings");
         ui::open_main_or_quit(cx, Arc::clone(&bus), logs.clone(), params.clone());
     });
 
-    // 开机自启 ☑（FR-6.1）：OS 级开关（enable/disable 幂等；菜单勾选态经
-    // 快照循环的 is_enabled 读数收敛——gpui-tray 在 action 分发后自带菜单
-    // 刷新，provider 现读现映）。
+    // 开机自启 ☑（FR-6.1）：OS 级开关（enable/disable 幂等；切换后刷新缓存原子）。
     cx.on_action(move |_action: &xcontrol_tray::ToggleAutostart, _cx: &mut App| {
         let Some(autostart) = autostart.as_ref() else {
-            tracing::warn!(target: "app::autostart", "无自启后端（平台 feature 未启用），忽略切换");
+            tracing::warn!(target: "app::autostart", "autostart backend unavailable; ignoring toggle");
             return;
         };
         if autostart.is_enabled() {
             match autostart.disable() {
-                Ok(()) => tracing::info!(target: "app::autostart", "开机自启已停用"),
+                Ok(()) => {
+                    autostart_cached.store(false, Ordering::Release);
+                    tracing::info!(target: "app::autostart", "autostart disabled");
+                }
                 Err(error) => {
-                    tracing::warn!(target: "app::autostart", %error, "开机自启停用失败")
+                    autostart_cached.store(autostart.is_enabled(), Ordering::Release);
+                    tracing::warn!(target: "app::autostart", %error, "failed to disable autostart");
                 }
             }
         } else {
             match autostart.enable() {
-                Ok(()) => tracing::info!(target: "app::autostart",
-                    "开机自启已启用（当前二进制路径生效；cargo run 与安装后路径不同）"),
+                Ok(()) => {
+                    autostart_cached.store(true, Ordering::Release);
+                    tracing::info!(target: "app::autostart",
+                        "autostart enabled");
+                }
                 Err(error) => {
-                    tracing::warn!(target: "app::autostart", %error, "开机自启启用失败")
+                    autostart_cached.store(autostart.is_enabled(), Ordering::Release);
+                    tracing::warn!(target: "app::autostart", %error, "failed to enable autostart");
                 }
             }
         }
     });
 
-    // 退出：销毁托盘（状态栏图标即时消失）+ 进程退出（QuitMode::Explicit 下
-    // 显式退出路径；会话侧由进程终止收尾，macOS terminate 语义）。
+    // 退出：先投递 CoreCommand::QuitApp 让会话优雅发送 Quit，再销毁托盘并退出进程。
+    let core_quit = core;
     cx.on_action(move |_action: &xcontrol_tray::QuitApp, cx: &mut App| {
-        tracing::info!(target: "app::tray", "托盘动作：退出");
+        tracing::info!(target: "app::tray", "quit requested from tray");
+        core_quit.send(CoreCommand::QuitApp);
         // 先克隆出控制器（全局借用随即释放），再销毁 + 退出。
         let controller = cx.try_global::<TrayGlobal>().map(|g| g.controller.clone());
         if let Some(controller) = controller
             && let Err(error) = controller.close(cx)
         {
-            tracing::warn!(target: "app::tray", %error, "托盘销毁失败（继续退出）");
+            tracing::warn!(target: "app::tray", %error, "failed to destroy tray icon on quit");
         }
         cx.quit();
     });
@@ -289,7 +303,7 @@ fn register_action_handlers(
 ///   `Running{paused:false}`；
 /// - 在线从机条目：对端名（版本协商 `Hello`）；延迟 M4 无指标来源恒 `None`；
 /// - 自启勾选：`Autostart::is_enabled` 实时读数。
-fn to_tray_snapshot(state: &AppState, autostart: Option<&Arc<dyn Autostart>>) -> TraySnapshot {
+fn to_tray_snapshot(state: &AppState, autostart_enabled: bool) -> TraySnapshot {
     let role = match state.role {
         Role::Host => TrayRole::Host,
         Role::Client => TrayRole::Client,
@@ -374,7 +388,7 @@ fn to_tray_snapshot(state: &AppState, autostart: Option<&Arc<dyn Autostart>>) ->
         transfer_cancelable,
         transfer_progress,
         latency_ms: None,
-        autostart_enabled: autostart.is_some_and(|backend| backend.is_enabled()),
+        autostart_enabled,
     }
 }
 
@@ -420,7 +434,7 @@ mod tests {
                     conn: conn.clone(),
                     ..AppState::default()
                 },
-                None,
+                false,
             );
             assert_eq!(snapshot.role, TrayRole::Host);
             assert!(!snapshot.connected);
@@ -437,7 +451,7 @@ mod tests {
                 peer_name: Some("mac-book".to_owned()),
                 ..AppState::default()
             },
-            None,
+            false,
         );
         assert_eq!(snapshot.slaves.len(), 1);
         assert_eq!(snapshot.slaves[0].name, "mac-book");
@@ -450,7 +464,7 @@ mod tests {
                 conn: ConnState::Running { paused: false },
                 ..AppState::default()
             },
-            None,
+            false,
         );
         assert!(snapshot.slaves.is_empty());
         let snapshot = to_tray_snapshot(
@@ -460,7 +474,7 @@ mod tests {
                 peer_name: Some("mac-book".to_owned()),
                 ..AppState::default()
             },
-            None,
+            false,
         );
         assert!(snapshot.paused);
         assert!(snapshot.slaves.is_empty(), "暂停时在线从机不参与投影");
@@ -474,7 +488,7 @@ mod tests {
                 },
                 ..AppState::default()
             },
-            None,
+            false,
         );
         assert!(snapshot.error);
 
@@ -485,7 +499,7 @@ mod tests {
                 conn: ConnState::Running { paused: false },
                 ..AppState::default()
             },
-            None,
+            false,
         );
         assert!(snapshot.connected);
         assert!(snapshot.slaves.is_empty(), "从机角色无从机子菜单数据");
@@ -495,18 +509,19 @@ mod tests {
                 conn: ConnState::Running { paused: true },
                 ..AppState::default()
             },
-            None,
+            false,
         );
         assert!(snapshot.paused);
         assert!(!snapshot.connected);
     }
 
-    /// 自启勾选态：无后端（默认测试编译面）恒 false（有后端时经 is_enabled
-    /// 实时读数——托盘实测覆盖）。
+    /// 自启勾选态：投影忠实透传缓存的自启状态。
     #[test]
     fn autostart_checkstate_follows_backend() {
-        let snapshot = to_tray_snapshot(&AppState::default(), None);
+        let snapshot = to_tray_snapshot(&AppState::default(), false);
         assert!(!snapshot.autostart_enabled);
+        let snapshot = to_tray_snapshot(&AppState::default(), true);
+        assert!(snapshot.autostart_enabled);
     }
 
     /// CoreHandle 仍是动作唯一出口（快照转换不触碰命令通道——编译期由

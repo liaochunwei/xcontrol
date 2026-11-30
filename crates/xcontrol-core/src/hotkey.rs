@@ -46,7 +46,7 @@ use xcontrol_proto::xkey::XKey;
 
 use crate::mods::ModifierTracker;
 
-/// 热键动作标识（docs/03 §4.6 四默认键）。
+/// 热键动作标识（docs/03 §4.6 默认键 + 接收文件热键）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeyId {
     /// 切到下一台（默认 `Ctrl+Alt+Right`）。
@@ -57,15 +57,18 @@ pub enum HotkeyId {
     BackToHost,
     /// 暂停/恢复 toggle（默认 `Ctrl+Alt+P`）。
     Pause,
+    /// 接收文件（默认 `Ctrl+Alt+V`；拉取对端挂起的文件清单）。
+    ReceiveFiles,
 }
 
 impl HotkeyId {
     /// 全量（config 字段序；[`HotkeySet::from_config`] 条目序与此一致）。
-    pub const ALL: [HotkeyId; 4] = [
+    pub const ALL: [HotkeyId; 5] = [
         HotkeyId::Next,
         HotkeyId::Prev,
         HotkeyId::BackToHost,
         HotkeyId::Pause,
+        HotkeyId::ReceiveFiles,
     ];
 
     /// 日志/UI 标签（config 字段名同源）。
@@ -76,6 +79,7 @@ impl HotkeyId {
             HotkeyId::Prev => "prev",
             HotkeyId::BackToHost => "back_to_host",
             HotkeyId::Pause => "pause",
+            HotkeyId::ReceiveFiles => "receive_files",
         }
     }
 }
@@ -208,6 +212,11 @@ impl HotkeySet {
                 config.back_to_host.as_str(),
             ),
             (HotkeyId::Pause, "hotkeys.pause", config.pause.as_str()),
+            (
+                HotkeyId::ReceiveFiles,
+                "hotkeys.receive_files",
+                config.receive_files.as_str(),
+            ),
         ];
         let mut entries = Vec::with_capacity(fields.len());
         for (id, field, raw) in fields {
@@ -448,12 +457,19 @@ mod tests {
 
     // —— config 解析 ——
 
-    /// 默认四键解析：组合与 docs/03 §4.6 默认表一致。
+    /// 默认五键解析：组合与 docs/03 §4.6 默认表 + receive_files 一致。
     #[test]
     fn default_config_parses_all_four() {
         let set = default_set();
-        assert_eq!(set.len(), 4);
+        assert_eq!(set.len(), 5);
         let ctrl_alt = ModFamilies::CTRL.union(ModFamilies::ALT);
+        assert_eq!(
+            set.combo(HotkeyId::ReceiveFiles),
+            Some(HotkeyCombo {
+                families: ctrl_alt,
+                key: xcontrol_proto::xkey::KEY_V,
+            })
+        );
         assert_eq!(
             set.combo(HotkeyId::Next),
             Some(HotkeyCombo {

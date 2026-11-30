@@ -36,15 +36,15 @@ jobs:
         include:
           # build_args 用矩阵字段下发，避免 run 步骤里写跨 shell 的条件语法；
           # linux 的 --exclude xcontrol-app 与 ci.yml build 步骤同一约束（见文件头注）。
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
-            build_args: --workspace
+            build_args: -p xcontrol-app -p xcontrol-cli --features macos
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            build_args: --workspace --exclude xcontrol-app
+            build_args: -p xcontrol-cli
           - os: windows-2022
             target: x86_64-pc-windows-msvc
-            build_args: --workspace
+            build_args: -p xcontrol-app -p xcontrol-cli --features windows
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

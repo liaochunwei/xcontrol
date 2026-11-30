@@ -111,9 +111,25 @@ pub trait Message {
     /// # Errors
     /// payload 编码失败，或 payload 超过帧头 `len: u16` 上限。
     fn encode_frame_into(&self, seq: u32, out: &mut Vec<u8>) -> Result<(), ProtoError> {
-        let mut payload = Vec::new();
-        self.encode_payload(&mut payload)?;
-        frame::encode_frame_into(seq, self.kind(), &payload, out)
+        let start = out.len();
+        out.resize(start + FRAME_HEADER_LEN, 0);
+        if let Err(err) = self.encode_payload(out) {
+            out.truncate(start);
+            return Err(err);
+        }
+        let payload_len = out.len() - start - FRAME_HEADER_LEN;
+        let Ok(len_u16) = u16::try_from(payload_len) else {
+            out.truncate(start);
+            return Err(ProtoError::PayloadTooLarge {
+                len: payload_len,
+                max: u16::MAX as usize,
+            });
+        };
+        let header = &mut out[start..start + FRAME_HEADER_LEN];
+        header[0..4].copy_from_slice(&seq.to_le_bytes());
+        header[4] = self.kind();
+        header[5..7].copy_from_slice(&len_u16.to_le_bytes());
+        Ok(())
     }
 
     /// 完整帧编码到独立缓冲。
@@ -121,7 +137,7 @@ pub trait Message {
     /// # Errors
     /// 同 [`Message::encode_frame_into`]。
     fn encode_frame(&self, seq: u32) -> Result<Vec<u8>, ProtoError> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(FRAME_HEADER_LEN + 16);
         self.encode_frame_into(seq, &mut out)?;
         Ok(out)
     }

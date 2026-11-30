@@ -279,8 +279,8 @@ pub fn merge_layout(
         };
         let id = u16::try_from(screens.len()).unwrap_or(ScreenId::MAX);
         let anchor_edge = direction_edge(direction);
-        // 锚点解析（见函数文档）：本机屏名 → 外接条目名 → 主屏 0。
-        let mut anchor = entry
+        // 锚点解析（见函数文档）：本机屏名 → 外接条目名 → 主屏 0（仅当 screens 非空时存在）。
+        let anchor_opt = entry
             .relative_to
             .as_ref()
             .and_then(|name| {
@@ -298,24 +298,46 @@ pub fn merge_layout(
                         .map(|(_, id)| *id)
                 })
             })
-            .unwrap_or(0);
-        // 同锚点同方向链式挂接：沿方向走到链尾。
-        while let Some(next) = edge_of(&screens, anchor, anchor_edge) {
-            anchor = next;
+            .or_else(|| screens.first().map(|s| s.id));
+        if let Some(mut anchor) = anchor_opt {
+            // 同锚点同方向链式挂接：沿方向走到链尾，步数上限为 screens.len() 防环死循环。
+            let max_steps = screens.len();
+            let mut steps = 0;
+            while steps < max_steps
+                && let Some(next) = edge_of(&screens, anchor, anchor_edge)
+            {
+                if next == anchor || next == id {
+                    break;
+                }
+                anchor = next;
+                steps += 1;
+            }
+            // 新条目：对侧边回连锚点（条目在锚点 direction 方向 → 回连边为对侧）。
+            let entry_edge = opposite_edge(anchor_edge);
+            screens.push(ScreenInfo {
+                id,
+                owner: externals_owner,
+                name: entry.id.clone(),
+                left: (entry_edge == ScreenEdge::Left).then_some(anchor),
+                right: (entry_edge == ScreenEdge::Right).then_some(anchor),
+                top: (entry_edge == ScreenEdge::Top).then_some(anchor),
+                bottom: (entry_edge == ScreenEdge::Bottom).then_some(anchor),
+                scale: 1.0,
+            });
+            set_edge(&mut screens, anchor, anchor_edge, id);
+        } else {
+            // local 为空时的首个外接条目：作为独立锚点入图，严禁自连成环。
+            screens.push(ScreenInfo {
+                id,
+                owner: externals_owner,
+                name: entry.id.clone(),
+                left: None,
+                right: None,
+                top: None,
+                bottom: None,
+                scale: 1.0,
+            });
         }
-        // 新条目：对侧边回连锚点（条目在锚点 direction 方向 → 回连边为对侧）。
-        let entry_edge = opposite_edge(anchor_edge);
-        screens.push(ScreenInfo {
-            id,
-            owner: externals_owner,
-            name: entry.id.clone(),
-            left: (entry_edge == ScreenEdge::Left).then_some(anchor),
-            right: (entry_edge == ScreenEdge::Right).then_some(anchor),
-            top: (entry_edge == ScreenEdge::Top).then_some(anchor),
-            bottom: (entry_edge == ScreenEdge::Bottom).then_some(anchor),
-            scale: 1.0,
-        });
-        set_edge(&mut screens, anchor, anchor_edge, id);
         assigned.push((entry.id.clone(), id));
     }
     ScreenLayout::new(screens)

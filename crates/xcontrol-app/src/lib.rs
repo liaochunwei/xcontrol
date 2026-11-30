@@ -43,7 +43,6 @@ pub mod hotkey_rt;
 pub mod layout_rt;
 pub mod logging;
 pub mod loopback;
-pub mod paste_intercept;
 pub mod session_rt;
 pub mod state;
 pub mod tray_rt;

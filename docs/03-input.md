@@ -195,6 +195,9 @@ action.drop = true                # 吞掉不注入
 | 切到上一台 | `Ctrl+Alt+←` | `[hotkeys].prev` |
 | 回主控 | `Ctrl+Alt+Home` | `[hotkeys].back_to_host` |
 | 暂停/恢复 | `Ctrl+Alt+P` | `[hotkeys].pause` |
+| 接收文件（拉取对端已复制文件） | `Ctrl+Alt+V` | `[hotkeys].receive_files` |
+
+- **接收文件热键跨端路由（2026-11-30 增补）**：`receive_files`（默认 `Ctrl+Alt+V`，向后兼容旧 `config.toml`）在主控与工作机两端均生效：光标位于主控本地（`ControlDir::None`）时由主控本地触发拉取；主控正控制工作机（`ControlDir::LocalControlsPeer`）时主控放行并转发该热键到当前受控工作机，由工作机 `HotkeyFilterSink` 拦截并拉取到本地剪贴板（保证同一快捷键始终拉取到当前光标所在的机器）。
 
 - 热键匹配发生在**映射之前**（用原始 XKey 判定），保证任意预设下热键行为一致。
 - **匹配语义（11-18-m4-hotkeys 实现定稿）**：
@@ -207,7 +210,7 @@ action.drop = true                # 吞掉不注入
   - **mac**：捕获流识别（CGEventTap active tap〔`CGEventTapOptions::Default`，M5 起——受控期间在 tap 层吞本地输入；2026-11-25 更正，此前误记为 ListenOnly〕+ `HotkeyFilter`，RegisterEventHotKey 不采用——捕获识别已覆盖且少一条 Carbon 依赖）。「不转发」的落点仍是 **app 层过滤不产出转发事件**（热键匹配发生在事件过 tap 之后，命中键照常送达本机；`session_rt` 捕获 poll → `HotkeyFilter` 命中 → 本地路由，未命中原样出站）；合成事件方向判定需设备位（§2 表 mac 行、`platform/macos.rs` 已知限制）。
   - **win**：`RegisterHotKey`（消息窗口线程，clipboard message-only 窗口先例）+ `WM_HOTKEY` → `HotkeyId`；命中组合由 OS 消费（不投递前台应用）。**LL hook 吞键（不调 `CallNextHookEx`）不采用**：与 hook 超时纪律「`CallNextHookEx` 恒先于一切」（docs/05 §2）冲突，且与 RegisterHotKey 的 OS 级消费语义重复——主控侧转发过滤由 app 层 `HotkeyFilter` 承担（双保险），从机侧「不注入」由注入前过滤承担。主键→VK 映射表（`winkeymap::xkey_to_vk`）覆盖字母/数字/F1–F24/导航/符号/小键盘；媒体键（`CK_*`）无 VK 语义不映射（热键注册路径不支持，事件流识别路径可用）。
   - **x11**：`grab_key` 被动抓取（root 窗口，`owner_events=false`）——**服务器侧精确匹配**即「精确集合」语义的 OS 层实现，grab 的按键只上报抓取客户端（焦点窗口收不到 = OS 级不投递）；修饰掩码不分左右手（天然「任一侧」）；CapsLock/NumLock/Mod5 锁定位按 {0, LOCK, M2, M5} 全 8 变体抓取（i3 同款），KeyPress 剥离锁定位后查表；按住的主键 autorepeat 重复 KeyPress 由事件循环 held 位集吞（与 win `MOD_NOREPEAT` / mac 流过滤吞尾同语义——「按住不重复路由」的三平台落点）。Xwayland（rootless）下 compositor 先行处理按键，X 客户端 grab 对 Wayland 原生焦点可能不触发（M4 实测记录见 docs/05 §3.1）。
-  - **从机注入前过滤（全平台统一）**：收到的事件流 → `HotkeyFilterSink`（包装映射引擎的 sink 适配层，**热键在映射之前**）→ 命中不注入本机 OS + 本地路由（Pause toggle 可用；Next/Prev/Home 无对端信令路径——`SwitchRequest` 主控→从机单向（docs/02 §4.2），反向信令属后续里程碑评估）。
+  - **从机注入前过滤（全平台统一）**：收到的事件流 → `HotkeyFilterSink`（包装映射引擎的 sink 适配层，**热键在映射之前**）→ 命中不注入本机 OS + 本地路由（`Pause` toggle 与 `ReceiveFiles` 文件拉取均可用；Next/Prev/Home 无对端信令路径——`SwitchRequest` 主控→从机单向（docs/02 §4.2），反向信令属后续里程碑评估）。
 - **切换路由语义（M4）**：Next/Prev → `SwitchRequest{target}` 信令握手（从机 `ReleaseAll` + `SwitchAck`；控制转移的完成——Ack 后的 `EnterScreen` 选点——依赖布局语义，随布局协商里程碑收口）；Home → 主控侧 `ReleaseControl`（`ReleaseAll` + `LeaveScreen{mods}` + 控制方向复位，完整闭环）；Pause → 暂停/恢复 toggle（FR-2.8）。切换类动作门控与 §5 边缘切换一致（仅 Running 未暂停、未被控；边缘切入门控另受 §5"死区"约束——受控期间与控制关系变化后 150ms 内不切入，2026-11-24）。
 - **Home 的落点 = 切入锚点**（2026-11-24）：macOS 主控在受控期间把光标锚定在切入处（docs/05 §1.2），回主控即**原地解冻**——不论当初是边缘切入还是热键切入，app 层都以切入锚点替换 core 序列里的落点 warp，并在重关联**之后**重放（锚点不可得时不做落点定位，光标随物理鼠标）。其余平台主控沿用 core 序列里的主屏内侧落点 `(0.5, 0.6)`。
 - Wayland 无全局热键 API 时的回退：GlobalShortcuts portal（compositor 支持）→ 否则启用"边缘双击"与"屏幕角落悬停"手势（设置中可关）。

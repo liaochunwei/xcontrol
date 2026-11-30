@@ -152,6 +152,13 @@ pub fn build_menu(state: &TrayState) -> Vec<MenuItem> {
             .disabled(true),
         );
     }
+    // 取消文件传输（FR-7.3）：传输进行中才渲染，点击触发 CancelFileTransfer。
+    if state.transfer_cancelable {
+        items.push(MenuItem::action(
+            xcontrol_i18n::tr("menu.cancel_transfer"),
+            CancelFileTransfer,
+        ));
+    }
     items.extend([
         MenuItem::separator(),
         MenuItem::action(xcontrol_i18n::tr("menu.open_settings"), OpenSettings),
@@ -171,7 +178,15 @@ fn slaves_submenu(slaves: &[SlaveInfo]) -> MenuItem {
     } else {
         slaves
             .iter()
-            .map(|slave| MenuItem::action(slave_label(slave), SwitchToSlave { target: 0 }))
+            .enumerate()
+            .map(|(idx, slave)| {
+                MenuItem::action(
+                    slave_label(slave),
+                    SwitchToSlave {
+                        target: u16::try_from(idx).unwrap_or(0),
+                    },
+                )
+            })
             .collect()
     };
     MenuItem::submenu(Menu::new(slaves_submenu_title()).items(items))

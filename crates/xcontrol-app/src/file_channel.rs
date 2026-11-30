@@ -134,13 +134,19 @@ pub struct FileHub {
     /// B 检测 → 回传 A 的回环）。跨会话保留（防线不随会话失效）。
     mounted_fp: Option<[u8; 16]>,
     mounted_at_ms: u64,
-    /// 拉取落盘累积（b-net 无磁盘面：WriteChunk 数据在 hub 暂存供测试/检查；
-    /// b-app 改为直写暂存文件）。
-    pub staged: Vec<(u32, u32, Vec<u8>)>,
-    /// 已校验完成的条目（transfer_id, entry）。
+    /// 已校验完成的条目（transfer_id, entry；有界保留最近 256 条）。
     pub verified: Vec<(u32, u32)>,
-    /// 条目级软失败记录（可重试语义，docs/02 §4.6 防护规则 6）。
+    /// 条目级软失败记录（可重试语义，docs/02 §4.6 防护规则 6；有界保留最近 256 条）。
     pub failures: Vec<String>,
+}
+
+const MAX_HUB_HISTORY: usize = 256;
+
+fn push_bounded<T>(vec: &mut Vec<T>, item: T) {
+    if vec.len() >= MAX_HUB_HISTORY {
+        vec.remove(0);
+    }
+    vec.push(item);
 }
 
 impl FileHub {
@@ -160,6 +166,12 @@ impl FileHub {
     pub fn file_capable(&self) -> bool {
         self.session_minor
             .is_some_and(|minor| minor >= FILE_MIN_MINOR)
+    }
+
+    /// 配置启用门控（`[file_transfer].enabled`，未配置默认开启）。
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.limits.is_none_or(|limits| limits.enabled)
     }
 
     /// 本机清单（泵读取发送）。
@@ -334,22 +346,27 @@ impl FileHub {
         paths: Vec<PathBuf>,
         now_ms: u64,
     ) {
+        if !self.is_enabled() {
+            return;
+        }
         let fingerprint = manifest_fingerprint(&entries);
         if self.mounted_fp == Some(fingerprint)
             && now_ms.saturating_sub(self.mounted_at_ms) <= MOUNT_ECHO_WINDOW_MS
         {
             tracing::debug!(target: TARGET,
-                "本机文件引用为刚物化的挂板回声（2s 窗口命中），不重新通告");
+                "ignoring file clipboard echo within 2s window");
             return;
         }
         // 配置面（切片 d R4）：总字节超上限 → 不发布（发送端自律）
         let max_bytes = self
             .limits
             .map_or(FileRefAnnounce::DEFAULT_MAX_TOTAL_BYTES, |l| l.max_bytes);
-        let total: u64 = entries.iter().map(|entry| entry.size).sum();
+        let total: u64 = entries
+            .iter()
+            .fold(0u64, |acc, entry| acc.saturating_add(entry.size));
         if total > max_bytes {
             tracing::warn!(target: TARGET, total, max_bytes,
-                "本机清单超配置上限（不发布）");
+                "local file manifest exceeds max_bytes; skipping");
             return;
         }
         let transfer_id = self.take_next_transfer_id();
@@ -365,8 +382,8 @@ impl FileHub {
             copied_at_ms,
         ) {
             Ok(Some(announce)) => {
-                tracing::info!(target: TARGET, transfer_id, entries = entries.len(),
-                    "本机清单已发布（待泵推送）");
+                tracing::debug!(target: TARGET, transfer_id, entries = entries.len(),
+                    "local file manifest published");
                 self.outbound_paths = paths.clone();
                 self.outbound_child_paths.clear();
                 self.rel_paths = paths
@@ -381,7 +398,7 @@ impl FileHub {
             }
             Ok(None) => {}
             Err(error) => {
-                tracing::warn!(target: TARGET, %error, "本机清单构建失败（超限/坏名），不发布");
+                tracing::warn!(target: TARGET, %error, "failed to build local file manifest");
             }
         }
     }
@@ -528,7 +545,6 @@ impl FileHub {
         self.pending = None;
         self.pull_request = None;
         self.pull_queue.clear();
-        self.staged.clear();
         self.verified.clear();
         self.failures.clear();
         self.outbound = None;
@@ -545,14 +561,71 @@ impl FileHub {
 
 /// 挂板回声抑制窗口：2s（docs/04 §5 防线 1 时间窗的文件域等价）。
 const MOUNT_ECHO_WINDOW_MS: u64 = 2_000;
+/// 暂存目录过期清理窗口：24 小时（避免临时文件无限堆积占满磁盘）。
+const STAGING_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// 目录展开响应超时：10 秒（与 chunk 空闲超时同量级）。
+const EXPAND_TIMEOUT: Duration = Duration::from_secs(10);
 /// 本机通告的 origin 身份（wire 字段必填；单会话拓扑 M4 至多一个对端，固定值
 /// 足够）。**seq 不再是常量**：接收端以 `(origin_id, origin_seq)` 代次去重
 /// （docs/04 §8.2），常量 seq 会让同机第二次起的复制被判 Duplicate 丢弃——
 /// "最后一次复制赢"失效（2026-11-28 双机实测暴露）；现按发布次序进程内单调递增。
 const LOCAL_ORIGIN_ID: [u8; 16] = [0xA1; 16];
-/// 暂存目录：系统临时目录子目录（docs/07 §9 专用暂存面）。
+/// 暂存目录：按用户隔离的系统临时子目录（docs/07 §9 专用暂存面）。
 fn staging_dir() -> PathBuf {
-    std::env::temp_dir().join("xcontrol-file-transfer")
+    let suffix = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "user".to_owned());
+    let safe_suffix: String = suffix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    let dir = std::env::temp_dir().join(format!(
+        "xcontrol-file-transfer-{}",
+        if safe_suffix.is_empty() {
+            "user"
+        } else {
+            &safe_suffix
+        }
+    ));
+    ensure_private_dir(&dir);
+    dir
+}
+
+fn ensure_private_dir(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// 清理超过 [`STAGING_TTL`] 的过期暂存子目录（启动/建连期调用一次，fail-soft）。
+pub fn cleanup_stale_staging_dirs() {
+    let root = staging_dir();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let expired = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > STAGING_TTL);
+        if expired {
+            let path = entry.path();
+            if meta.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 /// 暂存目录（集成测试可见性；生产代码用内部私有路径）。
@@ -587,8 +660,8 @@ pub fn accept_file_channel(
     control_session_id: [u8; 16],
     peer: SocketAddr,
 ) -> FileChannelGuard {
-    tracing::info!(target: TARGET, peer = %peer,
-        "文件通道接入（独立 TCP，FileBind 会话校验通过，docs/02 §4.6）");
+    tracing::debug!(target: TARGET, peer = %peer,
+        "file channel accepted");
     let (stop_tx, stop_rx) = watch::channel(false);
     let handle = tokio::spawn(run_file_pump(transport, control_session_id, stop_rx));
     FileChannelGuard { stop_tx, handle }
@@ -702,7 +775,8 @@ async fn run_file_pump(
     // 帧序号（独立连接独立计数，帧层 seq 仅诊断语义，docs/02 §4.1）。
     let mut wire_seq: u32 = 0;
     let peer = transport.peer();
-    tracing::info!(target: TARGET, %peer, "文件通道就绪（独立 TCP，元数据/拉流面开始）");
+    cleanup_stale_staging_dirs();
+    tracing::info!(target: TARGET, %peer, "file channel ready");
     loop {
         tokio::select! {
             // 停止信号（控制会话收尾 / host 换新通道）。
@@ -735,13 +809,13 @@ async fn run_file_pump(
                     }
                     Err(reason) => {
                         tracing::warn!(target: TARGET, reason, %peer,
-                            "文件通道帧违规（断开通道，3s 后重连）");
+                            "file channel frame violation; disconnecting");
                         break;
                     }
                 },
                 Err(error) => {
-                    tracing::info!(target: TARGET, %error, %peer,
-                        "文件通道收帧失败（通道断开，待独立重连）");
+                    tracing::debug!(target: TARGET, %error, %peer,
+                        "file channel read ended");
                     break;
                 }
             },
@@ -767,7 +841,7 @@ async fn run_file_pump(
                     let hub = lock_hub();
                     hub.outbound()
                         .cloned()
-                        .filter(|_| hub.file_capable())
+                        .filter(|_| hub.file_capable() && hub.is_enabled())
                 };
                 if let Some(announce) = announce {
                     let fingerprint = manifest_fingerprint(&announce.entries);
@@ -777,54 +851,72 @@ async fn run_file_pump(
                     if !already_sent {
                         serve.register(&announce);
                         channel_sent_fp = Some(fingerprint);
-                        tracing::info!(target: TARGET, transfer_id = announce.transfer_id,
-                            entries = announce.entries.len(), "FileRefAnnounce 出站");
+                        tracing::debug!(target: TARGET, transfer_id = announce.transfer_id,
+                            entries = announce.entries.len(), "sent FileRefAnnounce");
                         out.push(FileMsg::RefAnnounce(announce));
                     }
                 }
 
-                // 取消消费（切片 d）：对端 Cancel 帧 + 本地收尾（已成功条目
-                // 照常挂板，prd R3/R2）
+                // 取消消费（切片 d）：对端 Cancel 帧 + 立即本地收尾（已成功条目
+                // 照常挂板，重置 rx/staging/awaiting，避免多文件取消永不收敛）
                 if lock_hub().take_cancel() {
                     let tid = lock_hub().session().map(|session| session.transfer_id);
                     if let Some(transfer_id) = tid {
-                        out.push(FileMsg::Cancel(xcontrol_proto::file::FileCancel {
-                            transfer_id,
-                        }));
-                        let complete =
-                            lock_hub().record_progress(transfer_id, false, None);
-                        serving = None;
+                        let cancel = xcontrol_proto::file::FileCancel { transfer_id };
+                        let _ = rx.on_cancel(&cancel);
+                        out.push(FileMsg::Cancel(cancel));
                         staging = None;
-                        serve.release(transfer_id);
-                        tx.reset();
-                        if complete {
-                            mount_list(&lock_hub().finalize_session(), "已取消");
+                        awaiting_expand = None;
+                        let staged = lock_hub().finalize_session();
+                        if !staged.is_empty() {
+                            mount_list(&staged, "已取消");
                         }
                     }
                 }
+                // Expand 等待超时判定（10s 无响应 → 软失败释放等待，允许会话收敛）
+                if let Some((transfer_id, started)) = awaiting_expand
+                    && started.elapsed() >= EXPAND_TIMEOUT
+                {
+                    tracing::warn!(target: TARGET, transfer_id, "directory FileExpand timed out after 10s");
+                    let mut hub = lock_hub();
+                    push_bounded(
+                        &mut hub.failures,
+                        format!("transfer {transfer_id}：目录展开超时（10s）"),
+                    );
+                    hub.record_progress(transfer_id, false, None);
+                    drop(hub);
+                    awaiting_expand = None;
+                }
                 // ③ 待发拉取请求（size 取自 pending 槽清单；暂存文件同拍建立）。
-                // 接收端空闲门控：上一条目组装中不取下一条（队列顺序拉流语义；
-                // verified 由 record_rx_action 释放 active，下一拍自然继续）。
+                // 接收端空闲门控：上一条目组装或目录展开等待中不取下一条。
                 let pull = {
                     let mut hub = lock_hub();
-                    let idle = rx.active().is_none();
-                    hub.take_pull_request()
-                        .filter(|_| hub.file_capable() && idle)
+                    let idle = rx.active().is_none() && awaiting_expand.is_none();
+                    if hub.file_capable() && hub.is_enabled() && idle {
+                        hub.take_pull_request()
+                    } else {
+                        None
+                    }
                 };
                 if let Some((transfer_id, entry)) = pull {
-                    tracing::info!(target: TARGET, transfer_id, entry, "PullReq 出站（待发拉取消费）");
-                    let size = lock_hub()
-                        .pending()
-                        .and_then(|slot| slot.entries.get(entry as usize))
-                        .map(|entry| entry.size);
-                    let is_dir = lock_hub()
-                        .pending()
-                        .and_then(|slot| slot.entries.get(entry as usize))
-                        .is_some_and(|entry| entry.kind == FileEntryKind::Dir);
+                    tracing::debug!(target: TARGET, transfer_id, entry, "sent FilePullReq");
+                    let (size, is_dir, total, total_bytes) = {
+                        let hub = lock_hub();
+                        let pending = hub.pending();
+                        let size = pending
+                            .and_then(|slot| slot.entries.get(entry as usize))
+                            .map(|e| e.size);
+                        let is_dir = pending
+                            .and_then(|slot| slot.entries.get(entry as usize))
+                            .is_some_and(|e| e.kind == FileEntryKind::Dir);
+                        let (total, total_bytes) =
+                            pending.map_or((0usize, 0u64), |slot| (slot.entries.len(), slot.total_bytes));
+                        (size, is_dir, total, total_bytes)
+                    };
                     match size {
-                        // 目录条目（prd R1）：PullReq 触发对端 Expand——无字节流
-                        //（不 begin_pull/不建暂存）；子条目由 Expand 臂续拉入队
+                        // 目录条目（prd R1）：建立拉取会话 + PullReq 触发对端 Expand
                         Some(_size) if is_dir => {
+                            lock_hub().ensure_session(transfer_id, total, total_bytes);
                             awaiting_expand =
                                 Some((transfer_id, tokio::time::Instant::now()));
                             out.push(FileMsg::PullReq(FilePullReq {
@@ -834,12 +926,6 @@ async fn run_file_pump(
                             }));
                         }
                         Some(size) => {
-                            let (total, total_bytes) = lock_hub()
-                                .pending()
-                                .map_or(
-                                    (0usize, 0u64),
-                                    |slot| (slot.entries.len(), slot.total_bytes),
-                                );
                             lock_hub().ensure_session(transfer_id, total, total_bytes);
                             rx.begin_pull(transfer_id, entry, size);
                             // 暂存文件建立（树形 staging/{tid}/{rel}；名字经 proto
@@ -856,7 +942,7 @@ async fn run_file_pump(
                                 }
                                 Err(error) => {
                                     tracing::warn!(target: TARGET, %error,
-                                        "暂存文件创建失败（拉取继续，落盘面缺失）");
+                                        "failed to create staging file");
                                 }
                             }
                             out.push(FileMsg::PullReq(FilePullReq {
@@ -865,9 +951,12 @@ async fn run_file_pump(
                                 offset: 0,
                             }));
                         }
-                        None => lock_hub().failures.push(format!(
-                            "拉取请求越界：transfer {transfer_id} entry {entry}（pending 槽无此条目）"
-                        )),
+                        None => push_bounded(
+                            &mut lock_hub().failures,
+                            format!(
+                                "拉取请求越界：transfer {transfer_id} entry {entry}（pending 槽无此条目）"
+                            ),
+                        ),
                     }
                 }
 
@@ -877,16 +966,33 @@ async fn run_file_pump(
                     let Some(stream) = serving.as_mut() else {
                         unreachable!("循环条件已保证");
                     };
+                    if stream.remaining == 0 {
+                        // 0 字节文件无需读块，直接发空摘要 FileEnd 收尾
+                        let transfer_id = stream.transfer_id;
+                        let entry = stream.entry;
+                        out.push(FileMsg::End(FileEnd {
+                            transfer_id,
+                            entry,
+                            blake3: tx.end_digest(),
+                        }));
+                        let _ = tx.take_stream();
+                        serve.release(transfer_id);
+                        serving = None;
+                        break;
+                    }
                     use std::io::Read as _;
                     let read_to = stream.remaining.min(WIRE_CHUNK_LEN as u64) as usize;
                     let mut data = vec![0u8; read_to];
                     match stream.file.read(&mut data) {
                         Ok(0) => {
                             // 文件提前 EOF（拉取后文件被截断）：条目级软失败
-                            lock_hub().failures.push(format!(
-                                "transfer {} entry {}：源文件提前 EOF（可能已被修改），可重试",
-                                stream.transfer_id, stream.entry
-                            ));
+                            push_bounded(
+                                &mut lock_hub().failures,
+                                format!(
+                                    "transfer {} entry {}：源文件提前 EOF（可能已被修改），可重试",
+                                    stream.transfer_id, stream.entry
+                                ),
+                            );
                             let transfer_id = stream.transfer_id;
                             let entry = stream.entry;
                             out.push(FileMsg::Error(FileError {
@@ -906,20 +1012,20 @@ async fn run_file_pump(
                             // 不可失败；失败即内部不变量破坏 → 按违规断通道。
                             let Some(seq) = tx.next_seq() else {
                                 tracing::warn!(target: TARGET,
-                                    "服务流 seq 缺失（内部不变量破坏，断开）");
+                                    "file serve stream missing seq; disconnecting");
                                 violated = true;
                                 break;
                             };
                             if let Err(error) = tx.on_chunk_sent(seq, &data) {
                                 tracing::warn!(target: TARGET, %error,
-                                    "服务流记账越界（内部不变量破坏，断开）");
+                                    "file serve stream accounting error; disconnecting");
                                 violated = true;
                                 break;
                             }
                             let transfer_id = stream.transfer_id;
                             let entry = stream.entry;
-                            tracing::info!(target: TARGET, transfer_id, seq,
-                                len = data.len(), "【源端】FileChunk 出站");
+                            tracing::trace!(target: TARGET, transfer_id, seq,
+                                len = data.len(), "sent FileChunk");
                             out.push(FileMsg::Chunk(FileChunk {
                                 transfer_id,
                                 seq,
@@ -938,7 +1044,7 @@ async fn run_file_pump(
                             }
                         }
                         Err(error) => {
-                            tracing::warn!(target: TARGET, %error, "源文件读取失败（条目级软错误）");
+                            tracing::warn!(target: TARGET, %error, "failed to read source file");
                             let transfer_id = stream.transfer_id;
                             let entry = stream.entry;
                             out.push(FileMsg::Error(FileError {
@@ -957,27 +1063,23 @@ async fn run_file_pump(
                 // ① 接收端超时判定（空闲 10s / 总时长 30min → 条目软失败；
                 // on_tick 不产 Violation——记录面即可）
                 for action in rx.on_tick() {
-                    violated |= record_rx_action(
-                        action, &mut out, &mut serve, &mut tx, &mut staging,
-                    );
+                    violated |= record_rx_action(action, &mut out, &mut staging);
                 }
 
                 // 会话收敛判定（切片 d R1 目录面：事件驱动收敛替代计数完成）——
-                // 队列/请求/接收/服务/等待全空 = 全部条目处理完毕 → 收尾挂板。
-                // 【同线程重入修复】单次持锁完成全部判定（std Mutex 不可重入）。
+                // 队列/请求/接收/等待全空 = 全部接收条目处理完毕 → 收尾挂板（不与源端 serving 耦合）。
                 let converged = {
                     let hub = lock_hub();
                     hub.session().is_some()
                         && !hub.pull_pending()
                         && rx.active().is_none()
-                        && serving.is_none()
                         && awaiting_expand.is_none()
                 };
                 if converged {
                     let staged = lock_hub().finalize_session();
                     if staged.is_empty() {
                         tracing::warn!(target: TARGET,
-                            "拉取会话收敛：无成功条目（pending 保留，可经托盘重试）");
+                            "file pull finished with no verified entries");
                     } else {
                         mount_list(&staged, "完成");
                     }
@@ -1000,7 +1102,7 @@ async fn run_file_pump(
     transport.shutdown().await;
     // 通道死亡：清 hub 出站指纹（同清单经新通道重发）
     lock_hub().outbound_fp = None;
-    tracing::info!(target: TARGET, %peer, "文件通道关闭（重连由调用方按 3s 退避承接）");
+    tracing::debug!(target: TARGET, %peer, "file channel closed");
 }
 
 /// 单条入站文件域消息处理（返回违规标志：true = 断开文件通道）。
@@ -1018,51 +1120,51 @@ fn on_file_msg(
 ) -> bool {
     match msg {
         // 元数据面：入 pending 槽（代次失效/去重在 FileRefRx 内承接，docs/04 §8.2）。
-        FileMsg::RefAnnounce(announce) => match ref_rx.on_announce(announce.clone()) {
-            FileRefVerdict::Applied { .. } => {
-                tracing::info!(target: TARGET, transfer_id = announce.transfer_id,
-                    entries = announce.entries.len(), "对端清单入 pending 槽");
-                // 配置面（切片 d R4）：超协商上限 → Quota 退回，pending 不入。
-                // 【2026-11-27 双机冒烟根因修复】原实现两次独立 lock_hub()——
-                // 外层 guard 在 is_some_and 闭包内存活、内层再 lock 同线程 =
-                // std Mutex 不可重入 → **同线程死锁**（Linux 端入槽即沉默死，
-                // 双端心跳互断）。合并为单次持锁。
-                let exceed = {
-                    let hub = lock_hub();
-                    hub.limits().is_some_and(|limits| {
-                        hub.pending()
-                            .is_some_and(|slot| slot.total_bytes > limits.max_bytes)
-                    })
-                };
-                if exceed {
-                    let transfer_id = ref_rx.slot().map(|slot| slot.transfer_id);
-                    lock_hub().consume_pending();
-                    if let Some(transfer_id) = transfer_id {
-                        out.push(FileMsg::Error(FileError {
-                            transfer_id,
-                            entry: None,
-                            code: FileErrCode::QUOTA,
-                        }));
+        FileMsg::RefAnnounce(announce) => {
+            if !lock_hub().is_enabled() {
+                return false;
+            }
+            match ref_rx.on_announce(announce.clone()) {
+                FileRefVerdict::Applied { .. } => {
+                    tracing::debug!(target: TARGET, transfer_id = announce.transfer_id,
+                        entries = announce.entries.len(), "received remote file manifest");
+                    // 配置面（切片 d R4）：对**刚到达的 slot** 做上限检查，超限 → Quota 退回且不入 pending。
+                    let incoming_slot = ref_rx.slot().cloned();
+                    let exceed = incoming_slot.as_ref().is_some_and(|slot| {
+                        let hub = lock_hub();
+                        hub.limits()
+                            .is_some_and(|limits| slot.total_bytes > limits.max_bytes)
+                    });
+                    if exceed {
+                        let transfer_id = incoming_slot.map(|slot| slot.transfer_id);
+                        let _ = ref_rx.invalidate();
+                        if let Some(transfer_id) = transfer_id {
+                            out.push(FileMsg::Error(FileError {
+                                transfer_id,
+                                entry: None,
+                                code: FileErrCode::QUOTA,
+                            }));
+                        }
+                        tracing::warn!(target: TARGET, "remote file manifest exceeds quota");
+                        return false;
                     }
-                    tracing::warn!(target: TARGET, "对端清单超配置上限（Quota 退回）");
-                    return false;
+                    if let Some(slot) = incoming_slot {
+                        lock_hub().set_pending(slot);
+                    }
+                    false
                 }
-                if let Some(slot) = ref_rx.slot() {
-                    lock_hub().set_pending(slot.clone());
+                FileRefVerdict::Duplicate => false,
+                FileRefVerdict::Rejected { reason } => {
+                    tracing::warn!(target: TARGET, reason, "remote file manifest rejected by policy");
+                    false
                 }
-                false
             }
-            FileRefVerdict::Duplicate => false,
-            FileRefVerdict::Rejected { reason } => {
-                tracing::warn!(target: TARGET, reason, "文件清单被拒绝（策略面，不断连）");
-                false
-            }
-        },
+        }
         // 拉流面（源端角色）：PullReq 校验 → 服务流建立（真实文件读取，b-app
         // 接线）。路径在本端 hub（docs/07 §9：路径不出 wire、源端私有映射）。
         FileMsg::PullReq(req) => {
-            tracing::info!(target: TARGET, transfer_id = req.transfer_id, entry = req.entry,
-                offset = req.offset, "【源端】PullReq 到达");
+            tracing::debug!(target: TARGET, transfer_id = req.transfer_id, entry = req.entry,
+                offset = req.offset, "received FilePullReq");
             match serve.on_pull(&req) {
                 ServeVerdict::Grant {
                     transfer_id,
@@ -1092,7 +1194,7 @@ fn on_file_msg(
                             entries,
                         };
                         if let Err(reason) = serve.register_expand(&expand) {
-                            tracing::warn!(target: TARGET, reason, "源端 Expand 注册失败（断开）");
+                            tracing::warn!(target: TARGET, reason, "failed to register FileExpand on source; disconnecting");
                             return true;
                         }
                         lock_hub().push_child_paths(base as usize, child_paths);
@@ -1109,12 +1211,12 @@ fn on_file_msg(
                             // 实测根因 #3）。
                             if let Err(error) = tx.begin_entry(transfer_id, entry, remaining) {
                                 tracing::warn!(target: TARGET, %error,
-                                    "源端条目流开账失败（重置后继续）");
+                                    "failed to start source file entry stream");
                                 tx.reset();
                                 let _ = tx.begin_entry(transfer_id, entry, remaining);
                             }
-                            tracing::info!(target: TARGET, transfer_id, entry,
-                                remaining, "【源端】服务流建立（开始分块发送）");
+                            tracing::debug!(target: TARGET, transfer_id, entry,
+                                remaining, "serving file entry stream");
                             *serving = Some(stream);
                             false
                         }
@@ -1132,34 +1234,46 @@ fn on_file_msg(
                 }
                 ServeVerdict::Violation { reason } => {
                     tracing::warn!(target: TARGET, reason,
-                    "PullReq 违规（断开文件通道，docs/07 §9 索引寻址红线）");
+                    "FilePullReq violation; closing file channel");
                     true
                 }
             }
         }
         // 拉流面（接收端角色）：组装/校验/软失败。
         FileMsg::Chunk(chunk) => {
-            tracing::info!(target: TARGET, transfer_id = chunk.transfer_id, seq = chunk.seq,
-                len = chunk.data.len(), "【接收端】FileChunk 到达");
+            tracing::trace!(target: TARGET, transfer_id = chunk.transfer_id, seq = chunk.seq,
+                len = chunk.data.len(), "received FileChunk");
             let mut violated = false;
-            for action in rx.on_chunk(&chunk) {
-                violated |= record_rx_action(action, out, serve, tx, staging);
+            for action in rx.on_chunk(chunk) {
+                violated |= record_rx_action(action, out, staging);
             }
             violated
         }
         FileMsg::End(end) => {
-            tracing::info!(target: TARGET, transfer_id = end.transfer_id, entry = end.entry,
-                "【接收端】FileEnd 到达");
+            tracing::debug!(target: TARGET, transfer_id = end.transfer_id, entry = end.entry,
+                "received FileEnd");
             let mut violated = false;
             for action in rx.on_end(&end) {
-                violated |= record_rx_action(action, out, serve, tx, staging);
+                violated |= record_rx_action(action, out, staging);
             }
             violated
         }
         FileMsg::Error(error) => {
+            if awaiting.is_some_and(|(tid, _)| tid == error.transfer_id) {
+                *awaiting = None;
+                let mut hub = lock_hub();
+                push_bounded(
+                    &mut hub.failures,
+                    format!(
+                        "transfer {}：目录展开失败（code {}）",
+                        error.transfer_id, error.code.0
+                    ),
+                );
+                hub.record_progress(error.transfer_id, false, None);
+            }
             let mut violated = false;
             for action in rx.on_error(&error) {
-                violated |= record_rx_action(action, out, serve, tx, staging);
+                violated |= record_rx_action(action, out, staging);
             }
             violated
         }
@@ -1175,58 +1289,100 @@ fn on_file_msg(
                 serve.release(transfer_id);
                 tx.reset();
             }
+            if awaiting.is_some_and(|(tid, _)| tid == cancel.transfer_id) {
+                *awaiting = None;
+            }
             let mut violated = false;
             for action in rx.on_cancel(&cancel) {
-                violated |= record_rx_action(action, out, serve, tx, staging);
+                violated |= record_rx_action(action, out, staging);
             }
             violated
         }
         // FileBind：连接首帧由分派器消费，泵内再现 = 违规（绑定唯一）。
         FileMsg::Bind(_) => {
-            tracing::warn!(target: TARGET, "文件通道内重复 FileBind（绑定唯一，违规）");
+            tracing::warn!(target: TARGET, "duplicate FileBind on file channel");
             true
         }
-        // Expand：子树展开（切片 d 目录面，prd R1）——登记 + pending 追加 +
-        // 目录壳建立 + 文件子条目续拉入队。
+        // Expand：子树展开（切片 d 目录面，prd R1）——基于接收端 pending 槽校验
+        // transfer_id/parent/base 连续性（不再误调源端 serve.register_expand）。
         FileMsg::Expand(expand) => {
-            if let Err(reason) = serve.register_expand(&expand) {
-                tracing::warn!(target: TARGET, reason, "FileExpand 下标不连续（违规）");
-                true
-            } else {
-                let rel_prefix = lock_hub().rel_path_at(expand.parent as usize);
-                let base_usize = expand.base as usize;
-                let appended = lock_hub().append_pending_entries(
-                    base_usize,
-                    expand.entries.clone(),
-                    &rel_prefix,
-                );
-                if let Some((base, new_len)) = appended {
-                    // 暂存树根 + 父目录壳（mkdir -p；顶层父入挂板面）
-                    let tree_root = staging_dir().join(expand.transfer_id.to_string());
-                    let parent_shell = tree_root.join(&rel_prefix);
-                    let _ = std::fs::create_dir_all(&parent_shell);
-                    // 子目录壳（空子目录也落地）
-                    for (offset, entry) in expand.entries.iter().enumerate() {
-                        if entry.kind == FileEntryKind::Dir {
-                            let rel = format!("{rel_prefix}/{}", entry.name);
-                            let _ = std::fs::create_dir_all(tree_root.join(rel));
-                        }
-                        let _ = offset;
+            let validation = {
+                let hub = lock_hub();
+                match hub.pending() {
+                    None => Err("无活动 pending 槽却收到 FileExpand".to_owned()),
+                    Some(slot) if slot.transfer_id != expand.transfer_id => Err(format!(
+                        "Expand transfer_id {} 与 pending {} 不匹配",
+                        expand.transfer_id, slot.transfer_id
+                    )),
+                    Some(slot)
+                        if slot
+                            .entries
+                            .get(expand.parent as usize)
+                            .is_none_or(|e| e.kind != FileEntryKind::Dir) =>
+                    {
+                        Err(format!(
+                            "Expand parent {} 非 pending 目录条目",
+                            expand.parent
+                        ))
                     }
-                    // 顶层父：壳路径入挂板面（子树随目录带出）
-                    if !rel_prefix.contains('/') {
-                        let transfer_id = expand.transfer_id;
-                        lock_hub().note_expanded_parent(transfer_id, expand.parent, parent_shell);
+                    Some(slot) if expand.base as usize != slot.entries.len() => Err(format!(
+                        "Expand base {} 不等于 pending 下标空间上界 {}",
+                        expand.base,
+                        slot.entries.len()
+                    )),
+                    Some(slot)
+                        if slot.entries.len().saturating_add(expand.entries.len())
+                            > xcontrol_core::file_serve::MAX_MANIFEST_ENTRIES =>
+                    {
+                        Err("Expand 后总条目数超上限".to_owned())
                     }
-                    // 文件子条目续拉（下标序；Dir 子条目拉取触发再展开）
-                    let ids: Vec<(u32, u32)> = (base..new_len)
-                        .map(|index| (expand.transfer_id, index as u32))
-                        .collect();
-                    lock_hub().extend_pull_queue(ids);
+                    Some(_) => Ok(hub.rel_path_at(expand.parent as usize)),
                 }
-                *awaiting = None;
-                false
+            };
+            let rel_prefix = match validation {
+                Ok(prefix) => prefix,
+                Err(reason) => {
+                    tracing::warn!(target: TARGET, reason, "FileExpand validation failed");
+                    return true;
+                }
+            };
+            let depth = rel_prefix.split('/').count();
+            let base_usize = expand.base as usize;
+            let appended =
+                lock_hub().append_pending_entries(base_usize, expand.entries.clone(), &rel_prefix);
+            if let Some((base, new_len)) = appended {
+                // 暂存树根 + 父目录壳（mkdir -p；顶层父入挂板面）
+                let tree_root = staging_dir().join(expand.transfer_id.to_string());
+                let parent_shell = tree_root.join(&rel_prefix);
+                let _ = std::fs::create_dir_all(&parent_shell);
+                // 子目录壳（空子目录也落地）
+                for entry in &expand.entries {
+                    if entry.kind == FileEntryKind::Dir {
+                        let rel = format!("{rel_prefix}/{}", entry.name);
+                        let _ = std::fs::create_dir_all(tree_root.join(rel));
+                    }
+                }
+                // 顶层父：壳路径入挂板面（子树随目录带出）
+                if !rel_prefix.contains('/') {
+                    let transfer_id = expand.transfer_id;
+                    lock_hub().note_expanded_parent(transfer_id, expand.parent, parent_shell);
+                }
+                // 子条目续拉（下标序；超过 DIR_MAX_DEPTH 的子目录不再递归展开）
+                let ids: Vec<(u32, u32)> = (base..new_len)
+                    .enumerate()
+                    .filter(|(offset, _)| {
+                        let is_dir = expand
+                            .entries
+                            .get(*offset)
+                            .is_some_and(|e| e.kind == FileEntryKind::Dir);
+                        !is_dir || depth < DIR_MAX_DEPTH
+                    })
+                    .map(|(_, index)| (expand.transfer_id, index as u32))
+                    .collect();
+                lock_hub().extend_pull_queue(ids);
             }
+            *awaiting = None;
+            false
         }
         // 信用归还（源端角色）：窗口放行下一批分块（tick ④ 消化）。
         FileMsg::Ack(ack) => {
@@ -1241,9 +1397,9 @@ pub const DIR_MAX_DEPTH: usize = 4;
 /// 单批 Expand 条目上限（同清单单帧承载约束，docs/02 §4.6 防护规则 2）。
 pub const DIR_MAX_ENTRIES_PER_BATCH: usize = 512;
 
-/// 目录有界枚举（源端，prd R1）：深度优先收集子条目（扁平化 + 相对层深），
-/// 单批 ≤ [`DIR_MAX_ENTRIES_PER_BATCH`]、深度 ≤ [`DIR_MAX_DEPTH`]；
-/// 不可读条目跳过（fail-soft）。返回 (条目, 子路径表)。
+/// 目录直接子条目有界枚举（源端，prd R1）：单层枚举（子目录由接收端按需再发
+/// PullReq 递归展开，避免扁平化破坏目录层级与重复展开），单批 ≤
+/// [`DIR_MAX_ENTRIES_PER_BATCH`]；不可读或非法名条目跳过（fail-soft）。
 fn enumerate_dir(
     root: &PathBuf,
     depth_used: usize,
@@ -1251,34 +1407,26 @@ fn enumerate_dir(
 ) -> (Vec<FileEntry>, Vec<Option<PathBuf>>) {
     let mut entries = Vec::new();
     let mut paths: Vec<Option<PathBuf>> = Vec::new();
-    let budget = remaining.min(DIR_MAX_ENTRIES_PER_BATCH);
-    enumerate_recursive(root, depth_used, &mut entries, &mut paths, budget);
-    (entries, paths)
-}
-
-fn enumerate_recursive(
-    dir: &PathBuf,
-    depth_used: usize,
-    entries: &mut Vec<FileEntry>,
-    paths: &mut Vec<Option<PathBuf>>,
-    budget: usize,
-) {
-    if depth_used > DIR_MAX_DEPTH || entries.len() >= budget {
-        return;
+    if depth_used > DIR_MAX_DEPTH {
+        return (entries, paths);
     }
-    let Ok(reader) = std::fs::read_dir(dir) else {
-        return; // 不可读目录：fail-soft（枚举面缺失，不致命）
+    let budget = remaining.min(DIR_MAX_ENTRIES_PER_BATCH);
+    let Ok(reader) = std::fs::read_dir(root) else {
+        return (entries, paths); // 不可读目录：fail-soft
     };
     for item in reader.flatten() {
         if entries.len() >= budget {
-            return;
+            break;
         }
         let Ok(meta) = item.metadata() else {
             continue;
         };
-        let Some(name) = item.file_name().into_string().ok() else {
+        let Ok(name) = item.file_name().into_string() else {
             continue; // 非 UTF-8 名：跳过（wire name 要求 UTF-8 纯名）
         };
+        if !FileEntry::is_valid_name(&name) {
+            continue; // 含非法字符的名跳过，防止破坏协议编码
+        }
         let is_dir = meta.is_dir();
         let mtime_ms = meta
             .modified()
@@ -1299,14 +1447,12 @@ fn enumerate_recursive(
             children: 0,
         });
         paths.push(Some(item.path()));
-        if is_dir {
-            enumerate_recursive(&item.path(), depth_used + 1, entries, paths, budget);
-        }
     }
+    (entries, paths)
 }
 
-/// 服务流建立：按 hub 本机清单路径打开文件（transfer 匹配 + 下标合法；
-/// offset 定位）。失败返回条目级错误码（`FileError` 载荷）。
+/// 服务流建立：按 hub 本机清单路径（含目录展开后的子路径 `path_at`）打开文件；
+/// offset 定位。失败返回条目级错误码（`FileError` 载荷）。
 fn open_serving(
     transfer_id: u32,
     entry: u32,
@@ -1318,7 +1464,7 @@ fn open_serving(
         .outbound()
         .is_some_and(|announce| announce.transfer_id == transfer_id);
     let path = if matches_current {
-        hub.outbound_paths().get(entry as usize).cloned()
+        hub.path_at(entry as usize)
     } else {
         None
     };
@@ -1334,7 +1480,7 @@ fn open_serving(
         return Err(FileErrCode::NOT_FOUND);
     };
     let size = meta.len();
-    if offset + remaining > size {
+    if offset.saturating_add(remaining) > size {
         return Err(FileErrCode::SIZE_MISMATCH);
     }
     use std::io::Seek;
@@ -1349,14 +1495,12 @@ fn open_serving(
     })
 }
 
-/// 接收端动作落位：Ack → 出站；WriteChunk → 暂存落盘；Verified → 全条目完成
-/// 即挂板（多文件按序全量挂，单文件即单挂）+ 挂板回环防线登记；Failed → 记录；
+/// 接收端动作落位（仅操作接收端状态，不干扰并发的源端 `serve`/`tx`）：
+/// Ack → 出站；WriteChunk → 暂存落盘；Verified → 记账落盘；Failed → 记录；
 /// Violation → 返回 true（调用方断开文件通道）。
 fn record_rx_action(
     action: FileRxAction,
     out: &mut Vec<FileMsg>,
-    serve: &mut FileServe,
-    tx: &mut FileTx,
     staging: &mut Option<StagingEntry>,
 ) -> bool {
     match action {
@@ -1374,11 +1518,11 @@ fn record_rx_action(
                     use std::io::Write;
                     if let Err(error) = entry.file.write_all(&data) {
                         tracing::warn!(target: TARGET, %error,
-                            "暂存写入失败（条目继续，挂板面缺失）");
+                            "failed to write staging file");
                     }
                 }
                 None => {
-                    tracing::warn!(target: TARGET, "无暂存流收到 chunk（begin_pull 未建立暂存面）");
+                    tracing::warn!(target: TARGET, "received file chunk without active staging file");
                 }
             }
             false
@@ -1387,19 +1531,13 @@ fn record_rx_action(
             let staged_path = staging.as_ref().map(|s| s.path.clone());
             let complete = {
                 let mut hub = lock_hub();
-                hub.verified.push((transfer_id, entry));
-                hub.record_progress(transfer_id, true, staged_path.clone())
+                push_bounded(&mut hub.verified, (transfer_id, entry));
+                hub.record_progress(transfer_id, true, staged_path)
             };
-            serve.release(transfer_id);
-            if tx.should_end() {
-                let _ = tx.take_stream();
-            } else {
-                tx.reset();
-            }
             if let Some(staged) = staging.take() {
                 drop(staged.file); // 落盘句柄收尾（write_all 已刷入 OS 页缓存）
             }
-            let _ = complete; // 完成判定 = tick 收敛式（队列/接收/服务/等待全空）
+            let _ = complete; // 完成判定 = tick 收敛式（队列/接收/等待全空）
             false
         }
         FileRxAction::EntryFailed {
@@ -1407,46 +1545,43 @@ fn record_rx_action(
             reason,
             ..
         } => {
-            lock_hub()
-                .failures
-                .push(format!("transfer {transfer_id}：{reason}"));
-            lock_hub().record_progress(transfer_id, false, None);
-            serve.release(transfer_id);
-            tx.reset();
+            let mut hub = lock_hub();
+            push_bounded(
+                &mut hub.failures,
+                format!("transfer {transfer_id}：{reason}"),
+            );
+            hub.record_progress(transfer_id, false, None);
+            drop(hub);
             *staging = None; // 暂存流随条目失败废弃（失败条目不入挂板面）
             false
         }
         FileRxAction::Violation { reason } => {
-            tracing::warn!(target: TARGET, reason, "文件通道接收端违规（断开）");
+            tracing::warn!(target: TARGET, reason, "file channel receiver violation; disconnecting");
             true
         }
     }
 }
 
-/// 挂板（b-平台写路径，mac 实测；其余平台待实装——暂存文件已就绪，路径提示）。
-/// 挂板指纹沿用 pending 槽登记（检测面回声判定口径，docs/04 §8.3；
-/// 部分成功时为成功子集的保守口径）。
+/// 挂板（b-平台写路径，mac/wayland 实测；其余平台暂存路径提示）：
+/// 仅在平台挂板成功时消费 pending，挂板失败保留 pending 供用户重试。
 fn mount_list(paths: &[PathBuf], why: &str) {
     let fingerprint = lock_hub()
         .pending()
         .map_or([0; 16], |slot| slot.fingerprint);
     let now_ms = SystemClock::new().now_ms();
-    tracing::info!(target: TARGET, count = paths.len(), why, "拉取会话挂板");
-    mount_paths(paths, fingerprint, now_ms);
-    // 挂板完成后消费 pending（托盘「接收文件」条目随之消失——原仅透明粘贴
-    // 路径有 consume，托盘直驱路径漏掉导致菜单残留，2026-11-27 用户反馈）。
-    lock_hub().consume_pending();
+    tracing::debug!(target: TARGET, count = paths.len(), why, "mounting pulled files to clipboard");
+    let _ = mount_paths(paths, fingerprint, now_ms);
 }
 
 /// 平台挂板（docs/05 §0.2「挂板」列；mac = NSURL 实测路径，wayland =
-/// text/uri-list mime 直通；x11/win 待实装）。
+/// text/uri-list mime 直通；x11/win 待实装）。返回是否成功挂上系统剪贴板。
 #[cfg(any(feature = "macos", feature = "wayland"))]
-fn mount_paths(paths: &[PathBuf], fingerprint: [u8; 16], now_ms: u64) {
+fn mount_paths(paths: &[PathBuf], fingerprint: [u8; 16], now_ms: u64) -> bool {
     // 存在性过滤（暂存面写失败的条目剔除，防把空壳路径挂上剪贴板）
     let existing: Vec<PathBuf> = paths.iter().filter(|path| path.exists()).cloned().collect();
     if existing.is_empty() {
-        tracing::warn!(target: TARGET, "挂板面为空（暂存文件缺失），跳过");
-        return;
+        tracing::warn!(target: TARGET, "staged files missing on disk; skipping clipboard mount");
+        return false;
     }
     let mount_result = match crate::clip_rt::shared_clipboard() {
         Some(shared) => shared
@@ -1460,14 +1595,18 @@ fn mount_paths(paths: &[PathBuf], fingerprint: [u8; 16], now_ms: u64) {
     };
     match mount_result {
         Ok(_) => {
-            lock_hub().set_mounted(fingerprint, now_ms);
-            // 一次性消费（切片 c：透明粘贴/托盘条目随之消失；回环防线指纹已登记）
-            lock_hub().consume_pending();
+            let mut hub = lock_hub();
+            hub.set_mounted(fingerprint, now_ms);
+            // 一次性消费（切片 c：托盘条目随之消失；回环防线指纹已登记）
+            hub.consume_pending();
+            drop(hub);
             tracing::info!(target: TARGET, count = existing.len(),
-                "文件已物化并挂上本机剪贴板（可直接粘贴）");
+                "files received and mounted to clipboard");
+            true
         }
         Err(error) => {
-            tracing::warn!(target: TARGET, %error, "文件挂板失败（文件已暂存，可手动复制）");
+            tracing::warn!(target: TARGET, %error, "failed to mount staged files to clipboard");
+            false
         }
     }
 }
@@ -1475,11 +1614,12 @@ fn mount_paths(paths: &[PathBuf], fingerprint: [u8; 16], now_ms: u64) {
 /// 非 mac/wayland 平台：挂板路径未实装（docs/05 §0.2 挂板列 pending——
 /// win CF_HDROP / x11 uri-list 随平台实机实装补齐）；文件已暂存，路径留提示。
 #[cfg(not(any(feature = "macos", feature = "wayland")))]
-fn mount_paths(paths: &[PathBuf], _fingerprint: [u8; 16], _now_ms: u64) {
+fn mount_paths(paths: &[PathBuf], _fingerprint: [u8; 16], _now_ms: u64) -> bool {
     tracing::warn!(target: TARGET,
         paths = ?paths,
-        "本平台挂板未实装（docs/05 §0.2）：文件已暂存于 {:?}",
+        "file clipboard mount unsupported on this platform; files staged at {:?}",
         staging_dir());
+    false
 }
 
 // ============================================================
@@ -1505,7 +1645,7 @@ impl LocalFileRefDetector {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .change_count();
-        tracing::info!(target: TARGET, "【诊断】detector 就绪（共享实例，seen={seen}）");
+        tracing::debug!(target: TARGET, seen, "file clipboard detector ready");
         Some(Self {
             clipboard: clipboard.clone(),
             seen,
@@ -1513,45 +1653,51 @@ impl LocalFileRefDetector {
     }
 
     fn poll(&mut self, now_ms: u64) {
-        let mut clipboard = self
-            .clipboard
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tracing::info!(target: TARGET, seen = self.seen, now = clipboard.change_count(),
-            "【诊断】poll 心跳");
-        if !clipboard.has_changes_since(self.seen) {
-            return;
-        }
-        tracing::info!(target: TARGET, seen = self.seen, now = clipboard.change_count(), "检测器：变化确认");
-        self.seen = clipboard.change_count();
-        tracing::info!(target: TARGET, "检测器：剪贴板变化（change_count={}）", self.seen);
-        let Ok(Some(paths)) = clipboard.read_file_urls(FileRefAnnounce::MAX_ENTRIES) else {
-            tracing::debug!(target: TARGET, "检测器：非文件引用（文件域静默）");
-            return;
+        // 持锁临界区仅覆盖剪贴板读取，随后立即释放 SHARED_CLIPBOARD，避免在持锁期做
+        // 磁盘 std::fs::metadata 或再获取 FILE_HUB 锁（防锁嵌套与主线程阻塞）。
+        let paths = {
+            let mut clipboard = self
+                .clipboard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !clipboard.has_changes_since(self.seen) {
+                return;
+            }
+            self.seen = clipboard.change_count();
+            tracing::debug!(target: TARGET, change_count = self.seen, "file detector observed clipboard change");
+            match clipboard.read_file_urls(FileRefAnnounce::MAX_ENTRIES) {
+                Ok(Some(paths)) if !paths.is_empty() => paths,
+                _ => {
+                    tracing::debug!(target: TARGET, "file detector: clipboard has no file URLs");
+                    return;
+                }
+            }
         };
-        tracing::info!(target: TARGET, count = paths.len(), "检测器：文件引用命中");
-        // 【bisect-3 结论：不发布就不断连 → 根因在 announce 出站/入槽一对动作；
-        // 检测器读面本身无害。恢复发布（bisect-4 两端托盘投影仍摘）。】
-        // stat → 清单条目（不存在/读取失败的条目剔除——发送面只服务可得文件）
+        tracing::debug!(target: TARGET, count = paths.len(), "file detector matched local file URLs");
+        // stat → 清单条目（不存在/读取失败/非法名的条目剔除——发送面只服务可得文件）
         let mut entries: Vec<FileEntry> = Vec::new();
         let mut valid: Vec<PathBuf> = Vec::new();
         for path in paths {
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
-            let Some(name) = path.file_name() else {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            if !FileEntry::is_valid_name(name) {
+                continue;
+            }
             let mtime_ms = meta
                 .modified()
                 .ok()
                 .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+            let is_dir = meta.is_dir();
             entries.push(FileEntry {
-                name: name.to_string_lossy().into_owned(),
-                size: meta.len(),
+                name: name.to_owned(),
+                size: if is_dir { 0 } else { meta.len() },
                 mtime_ms,
-                kind: if meta.is_dir() {
+                kind: if is_dir {
                     FileEntryKind::Dir
                 } else {
                     FileEntryKind::File
@@ -1579,13 +1725,13 @@ async fn send_file_frames(
         let kind = msg.as_message().kind();
         let mut single = Vec::new();
         if let Err(error) = msg.as_message().encode_frame_into(*wire_seq, &mut single) {
-            tracing::warn!(target: TARGET, kind, %error, "文件域出站帧编码失败（丢弃）");
+            tracing::warn!(target: TARGET, kind, %error, "failed to encode outbound file frame");
             continue;
         }
-        tracing::debug!(target: TARGET, kind, len = single.len(), "文件域出站帧");
+        tracing::debug!(target: TARGET, kind, len = single.len(), "outbound file frame");
         *wire_seq = wire_seq.wrapping_add(1);
         if let Err(error) = transport.send(&single).await {
-            tracing::warn!(target: TARGET, %error, "文件域帧发送失败（通道断开）");
+            tracing::warn!(target: TARGET, %error, "failed to send file frame");
             return Err(error);
         }
         count += 1;
@@ -1619,9 +1765,13 @@ pub async fn client_file_channel_loop(
         if *stop.borrow_and_update() {
             break;
         }
-        // 协商门控（docs/02 §4.6）：minor 未就绪或 < 2 → 等待（200ms 拍），
+        // 协商门控（docs/02 §4.6）：minor 未就绪或 < 2 或配置禁用 → 等待（200ms 拍），
         // 不拨号（1.0/1.1 对端不建文件连接）。
-        if !lock_hub().file_capable() {
+        let can_dial = {
+            let hub = lock_hub();
+            hub.file_capable() && hub.is_enabled()
+        };
+        if !can_dial {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
                 _ = stop.changed() => break,
@@ -1633,12 +1783,12 @@ pub async fn client_file_channel_loop(
                 if *stop.borrow_and_update() {
                     break;
                 }
-                tracing::info!(target: TARGET, addr = %addr,
-                    "文件通道断开：3s 后独立重连（控制会话不受影响）");
+                tracing::debug!(target: TARGET, addr = %addr,
+                    "file channel disconnected; retrying in 3s");
             }
             Err(error) => {
                 tracing::warn!(target: TARGET, addr = %addr, %error,
-                    "文件通道拨号失败（3s 后重试）");
+                    "file channel dial failed; retrying in 3s");
             }
         }
         tokio::select! {
@@ -1646,7 +1796,7 @@ pub async fn client_file_channel_loop(
             _ = stop.changed() => break,
         }
     }
-    tracing::info!(target: TARGET, addr = %addr, "文件通道循环退出（控制会话收尾）");
+    tracing::debug!(target: TARGET, addr = %addr, "file channel loop exited");
 }
 
 /// 单次文件通道拨号：TCP + 独立 Noise 握手 → 首帧 `FileBind{session_id}`

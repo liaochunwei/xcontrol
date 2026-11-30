@@ -22,16 +22,17 @@ gpui-tray 菜单 action（原生 MenuItem+action 分发）→ GPUI executor（�
 
 ## 组件与交互
 
-- 表单用 gpui-kit Form/Input/Switch；简单开关类配置**即时生效并持久化**（TOML）；批量编辑类页面（热键/剪贴板范围/映射）走确认式提交，按钮统一叫「保存」（曾叫「应用」，后统一）——新页面按交互形态二选一，不要混用。破坏性操作（改安全码/清空日志）必须确认框。
+- 视觉原语集中在 `crates/xcontrol-app/src/ui/kit.rs`（`page_header` / `section_title` / `card` / `card_list` / `divider` / `setting_row` / `kv_row` / `badge` / `kbd_badge` / `status_dot` / `toast_banner`），全部使用 `ActiveTheme` 令牌自适应深浅模式，禁止硬编码色值；左侧导航带品牌头、实时状态灯与内置 Lucide `IconName`，常规页面由 `settings-page-scroll` 垂直滚动容器承接，避免窗口裁切。
+- 表单用 gpui-kit Input/Switch/Select/Button；简单开关与预设档位**即时生效并持久化**（TOML）；批量编辑类页面（热键页「恢复默认 / 保存全部」、剪贴板字节输入、新增规则/布局表单）走确认式提交，按钮统一叫「保存」/「保存全部」。破坏性操作（改安全码/清空日志）必须经确认模态。
 - 权限缺失 → 状态页可点击的修复指引（跳系统设置/文档）。
-- 文案 key 化 `tr("menu.pause")`；v1 至少 zh-CN 完整；zh/en 双表 parity 由测试钉死。
-- 指标刷新 500ms 节流，避免高频重绘。
+- 文案 key 化 `tr("menu.pause")`；zh/en 双表 parity 由测试钉死，禁止在 GPUI 文案中写字面量 Markdown 语法（如 `**...**`）。
+- 视图刷新通过 `StateBus::version()` 与 `LogBuffer::version()` 版本门控增量拉取（空闲期零重绘、零 500 行克隆）；`autostart_enabled` 仅在构造与切换时查 OS 并缓存，禁止在 `render` 热路径做磁盘/注册表 I/O。
 
-## 术语与文案约定（2025-11 实测反馈定稿）
+## 术语与文案约定（2025-11 实测反馈定稿；2026-11-30 增补）
 
-- 用户可见面一律称**工作机**（曾用"从机"），en 用 client；**内部标识不改**：i18n key 名、config `role="client"`、日志/代码 slave 命名、tracing target 保持原样——只改显示层。
-- 设置页按角色过滤：`Page::visible_for(role)`（Host→布局/热键；Client→映射）；当前页因切角色被隐藏时 render 期回落状态页。
-- 语言敏感反查显示串（下拉选中文本→语义值）依赖不变量：该组选项文案 zh/en 全等、未命中回退值恰为"默认语义"；改文案必须换下标存取，否则两语言下反查行为分裂。
+- 用户可见面一律称**工作机**（曾用"从机"），en 用 client；**内部标识不改**：i18n key 名、config `role="client"`、代码 slave 命名、tracing target 保持原样——只改显示层。
+- 设置页按角色过滤：`Page::visible_for(role)`（Host 独占「屏幕布局」；Client 独占「按键映射」；「全局热键」自 2026-11-30 起**双角色均可见**——主控配五组热键、工作机精简展示接收文件 `Ctrl+Alt+V` 与暂停/恢复两组）；当前页因切角色被隐藏时 render 期回落状态页。
+- 语言敏感反查显示串（下拉选中文本→语义值，如布局方位/映射目标）必须同时匹配 `Lang::ZhCn` 与 `Lang::En`（`tr_with`），避免窗口内热切语言后旧下拉快照串匹配失败。
 
 ## i18n 测试竞态
 

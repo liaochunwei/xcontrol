@@ -1,0 +1,8 @@
+{"file": "docs/02-protocol.md", "reason": "File filename validation and protocol rules"}
+{"file": "docs/03-input.md", "reason": "Receive Files global hotkey and cross-peer routing"}
+{"file": "docs/06-ui.md", "reason": "Modern Settings UI, client hotkeys visibility, and i18n/logging boundary"}
+{"file": "docs/08-engineering.md", "reason": "English structured logging discipline and module layout"}
+{"file": ".trellis/spec/rust-core/architecture-rules.md", "reason": "Layering red lines and modularized directories"}
+{"file": ".trellis/spec/rust-core/logging-targets.md", "reason": "Tracing target audit table and INFO level discipline"}
+{"file": ".trellis/spec/rust-platform/ui-tray.md", "reason": "Modern UI card primitives, dual-role hotkeys, and version-gated refresh"}
+{"file": ".trellis/spec/rust-platform/platform-code.md", "reason": "macOS read_file_urls pitfall and injector Drop safety"}

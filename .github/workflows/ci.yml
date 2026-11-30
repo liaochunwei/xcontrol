@@ -114,6 +114,10 @@ jobs:
           cargo test -p xcontrol-input -p xcontrol-clipboard --features xcontrol-input/macos,xcontrol-clipboard/macos
           cargo clippy -p xcontrol-tray --features xcontrol-tray/macos,xcontrol-tray/gpui --all-targets -- -D warnings
           cargo test -p xcontrol-tray --features xcontrol-tray/macos,xcontrol-tray/gpui
+          cargo clippy -p xcontrol-config --features keychain,std-paths --all-targets -- -D warnings
+          cargo test -p xcontrol-config --features keychain,std-paths
+          cargo clippy -p xcontrol-app --features macos --all-targets -- -D warnings
+          cargo test -p xcontrol-app --features macos
 
       # 平台 feature 编译验证（windows runner 专属，11-17-m3-input-win 接线；
       # 11-17-m3-clipboard-win-x11 并入 clipboard 侧）：
@@ -135,6 +139,10 @@ jobs:
           # 封装，11-18-m4-tray；target=windows 门控依赖在本步真实编译）。
           cargo clippy -p xcontrol-tray --features xcontrol-tray/windows --all-targets -- -D warnings
           cargo test -p xcontrol-tray --features xcontrol-tray/windows
+          cargo clippy -p xcontrol-config --features keychain,std-paths --all-targets -- -D warnings
+          cargo test -p xcontrol-config --features keychain,std-paths
+          cargo clippy -p xcontrol-app --features windows --all-targets -- -D warnings
+          cargo test -p xcontrol-app --features windows
 
       # 平台 feature 编译验证（linux runner 专属，11-17-m3-input-x11 接线；
       # 11-17-m3-clipboard-win-x11 并入 clipboard 侧）：
@@ -154,6 +162,10 @@ jobs:
           # linux runner 可真实编译——注意 gpui feature 不开，托盘集成面在 mac 验证）。
           cargo clippy -p xcontrol-tray --features xcontrol-tray/x11 --all-targets -- -D warnings
           cargo test -p xcontrol-tray --features xcontrol-tray/x11
+          cargo clippy -p xcontrol-tray --features xcontrol-tray/wayland --all-targets -- -D warnings
+          cargo test -p xcontrol-tray --features xcontrol-tray/wayland
+          cargo clippy -p xcontrol-config --features keychain,std-paths --all-targets -- -D warnings
+          cargo test -p xcontrol-config --features keychain,std-paths
           # Wayland 剪贴板 feature（11-19-m5-clipboard-full）：wl-clipboard-rs 纯 Rust
           # Wayland 客户端（default features = Rust backend，不依赖系统 libwayland），
           # ubuntu runner 无需装系统包；连接类测试按 WAYLAND_DISPLAY socket 存在性
@@ -220,7 +232,7 @@ jobs:
       - name: Smoke run each fuzz target (20s each; 30s kill-guard is not a failure)
         working-directory: crates/xcontrol-proto/fuzz
         run: |
-          for target in frame_decode clip_announce; do
+          for target in frame_decode clip_announce file_decode; do
             status=0
             timeout 30 cargo +nightly fuzz run "$target" -- -max_total_time=20 || status=$?
             # 124 = 外层 timeout 兜底触发（挂死被杀）：冒烟语义下不算失败；

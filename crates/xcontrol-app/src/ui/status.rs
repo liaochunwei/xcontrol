@@ -1,28 +1,17 @@
 //! 状态页（docs/06 §4「状态（默认首页）」）。
 //!
 //! 纯投影：入参只有 [`AppState`] 快照 + 命令入口——不持有、不回写任何会话状态。
-//! 行 = 标签 + 当前值（角色/连接/对端/会话 id/事件与报文计数/最近错误）；
-//! M4 补充（docs/06 §4 + PRD Requirement 2）：
-//!
-//! - **在线从机列表**（主控运行中显示对端名 + 「切换」按钮——FR-2.5「直接切换」，
-//!   走 `CoreCommand::SwitchToSlave`，托盘子菜单同信令）；
-//! - 运行时等待相提示（FR-6.3 向导流：无码待命状态可见）。
-//!
-//! 11-21 实测反馈：状态页**不设角色切换控件**（原「切换角色」按钮 + 确认模态
-//! 已移除）——角色切换只走托盘菜单（FR-1.1，`CoreCommand::SwitchRole` 命令
-//! 链路保留，docs/06 §4）。
+//! 现代分组卡片布局：顶部主连接英雄卡（实时状态灯 + 对端名 + 快捷切换/接收文件）
+//! + 运行统计卡片 + 候选主控列表（多主控发现时展示）。
 
-use gpui_kit::component::button::Button;
-use gpui_kit::component::{ActiveTheme, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, FontWeight, SharedString, Window, div, px};
 use xcontrol_config::Role;
 
-use super::SettingsView;
-use crate::state::AppState;
-
-/// 标签列固定宽度（对齐右侧值列）。
-const LABEL_WIDTH: f32 = 92.;
+use super::{SettingsView, kit};
+use crate::state::{AppState, ConnState};
 
 /// 渲染状态页。
 pub(super) fn render(
@@ -31,83 +20,146 @@ pub(super) fn render(
     cx: &mut Context<SettingsView>,
 ) -> gpui_kit::Div {
     let theme = cx.theme().clone();
-    let muted = theme.muted_foreground;
-    let mut page = v_flex()
-        .gap_2()
-        .child(
-            div()
-                .child(xcontrol_i18n::tr("page.status"))
-                .text_size(px(15.))
-                .font_weight(FontWeight::MEDIUM),
-        )
-        .child(
-            div()
-                .child(xcontrol_i18n::tr("status.subtitle"))
-                .text_size(px(12.))
-                .text_color(muted),
-        );
+    let (dot_color, badge_bg, badge_fg) = match &view.state.conn {
+        ConnState::Running { paused: false } => {
+            (theme.success, theme.success.opacity(0.14), theme.success)
+        }
+        ConnState::Running { paused: true } => {
+            (theme.warning, theme.warning.opacity(0.16), theme.warning)
+        }
+        ConnState::Connecting | ConnState::Handshaking => {
+            (theme.info, theme.info.opacity(0.14), theme.info)
+        }
+        ConnState::Idle | ConnState::Disconnected { .. } => (
+            theme.muted_foreground,
+            theme.secondary,
+            theme.muted_foreground,
+        ),
+    };
 
-    for (index, (label, value, is_error)) in rows(&view.state).into_iter().enumerate() {
-        page = page.child(row(
-            index,
-            &label,
+    let mut page = v_flex().gap_4().child(kit::page_header(
+        xcontrol_i18n::tr("page.status"),
+        xcontrol_i18n::tr("status.subtitle"),
+        &theme,
+    ));
+
+    // 主连接英雄卡（角色 + 实时连接状态 + 快捷动作）。
+    let peer_headline = view
+        .state
+        .peer_name
+        .clone()
+        .unwrap_or_else(|| view.state.conn.label());
+    let mut hero = kit::card(&theme).child(
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_3()
+                    .child(kit::status_dot(dot_color))
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .child(SharedString::from(peer_headline))
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground),
+                            )
+                            .child(
+                                div()
+                                    .child(SharedString::from(role_label(view.state.role)))
+                                    .text_size(px(12.))
+                                    .text_color(theme.muted_foreground),
+                            ),
+                    ),
+            )
+            .child(kit::badge(view.state.conn.label(), badge_bg, badge_fg)),
+    );
+
+    // 快捷动作行：主控运行中可一键切到在线从机；运行未暂停时双端均有一键接收文件。
+    let running_active = matches!(view.state.conn, ConnState::Running { paused: false });
+    if running_active {
+        let mut actions = h_flex().gap_2().pt_1();
+        if view.state.role == Role::Host
+            && let Some(peer) = view.state.peer_name.clone()
+        {
+            actions = actions.child(
+                Button::new("status-switch-slave")
+                    .primary()
+                    .compact()
+                    .icon(IconName::ArrowRight)
+                    .label(SharedString::from(xcontrol_i18n::trf(
+                        "status.switch_to",
+                        &[("peer", &peer)],
+                    )))
+                    .on_click(cx.listener(|view: &mut SettingsView, _ev, _window, cx| {
+                        tracing::debug!(target: "app::ui", "status page switch to client");
+                        view.core
+                            .send(crate::state::CoreCommand::SwitchToSlave { target: 0 });
+                        cx.notify();
+                    })),
+            );
+        }
+        actions = actions.child(
+            Button::new("status-receive-files")
+                .compact()
+                .icon(IconName::File)
+                .label(SharedString::from(format!(
+                    "{} ({})",
+                    xcontrol_i18n::tr("status.receive_files"),
+                    view.config.hotkeys.receive_files
+                )))
+                .on_click(cx.listener(|view: &mut SettingsView, _ev, _window, cx| {
+                    tracing::debug!(target: "app::ui", "status page receive files clicked");
+                    view.core.send(crate::state::CoreCommand::TransferFiles);
+                    cx.notify();
+                })),
+        );
+        hero = hero.child(kit::divider(&theme)).child(actions);
+    }
+
+    page = page.child(hero);
+
+    // 运行统计卡片（保留完整快照字段投影）。
+    let all_rows = rows(&view.state);
+    let mut stats_card = kit::card_list(&theme);
+    for (index, (label, value, is_error)) in all_rows.into_iter().enumerate() {
+        if index > 0 {
+            stats_card = stats_card.child(kit::divider(&theme));
+        }
+        stats_card = stats_card.child(div().id(("status-row", index)).child(kit::kv_row(
+            label,
             value,
             if is_error {
                 theme.danger
             } else {
                 theme.foreground
             },
-            muted,
-        ));
+            &theme,
+        )));
     }
+    page = page.child(
+        v_flex()
+            .gap_2()
+            .child(kit::section_title(
+                xcontrol_i18n::tr("status.section_diagnostics"),
+                &theme,
+            ))
+            .child(stats_card),
+    );
 
-    // 在线从机（FR-2.5）：主控运行中且有对端名 → 一行一个「切换」按钮。
-    if view.state.role == Role::Host
-        && matches!(
-            view.state.conn,
-            crate::state::ConnState::Running { paused: false }
-        )
-        && let Some(peer) = view.state.peer_name.clone()
-    {
-        page = page.child(
-            v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .child(xcontrol_i18n::tr("status.slaves_hint"))
-                        .text_size(px(12.))
-                        .text_color(muted),
-                )
-                .child(
-                    gpui_kit::component::h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("status-switch-slave")
-                                .label(SharedString::from(xcontrol_i18n::trf(
-                                    "status.switch_to",
-                                    &[("peer", &peer)],
-                                )))
-                                .on_click(cx.listener(|view: &mut SettingsView, _ev, _window, cx| {
-                                    tracing::info!(target: "app::ui", "状态页：直接切换到在线从机（FR-2.5）");
-                                    view.core.send(crate::state::CoreCommand::SwitchToSlave { target: 0 });
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        );
-    }
-
-    // 候选主控列表（FR-5.5）：发现循环投影（多主控待确认 / 错码软排除标注 /
-    // 已记忆标记）。每台候选一个「连接并记住」按钮 → ConfirmHost 命令 + config
-    // 落盘（net.confirmed_host，docs/00 FR-5.5"选择后优先连接记住的主控"）。
+    // 候选主控列表（FR-5.5：多主控发现或待确认时呈现）。
     if !view.state.host_candidates.is_empty() {
-        let mut section = v_flex().gap_1().child(
-            div()
-                .child(xcontrol_i18n::tr("status.candidates_hint"))
-                .text_size(px(12.))
-                .text_color(muted),
-        );
+        let mut card = kit::card_list(&theme);
         for (index, candidate) in view.state.host_candidates.iter().enumerate() {
+            if index > 0 {
+                card = card.child(kit::divider(&theme));
+            }
             let display_name = if candidate.name.is_empty() {
                 candidate.addr.as_str()
             } else {
@@ -126,58 +178,73 @@ pub(super) fn render(
                 label.push_str(xcontrol_i18n::tr("common.last_handshake_failed"));
             }
             let instance_id = candidate.instance_id_hex.clone();
-            section = section.child(
-                gpui_kit::component::h_flex()
-                    .gap_2()
+            let btn = Button::new(("status-confirm-host", index))
+                .compact()
+                .label(if candidate.confirmed {
+                    xcontrol_i18n::tr("status.confirmed_reconnect")
+                } else {
+                    xcontrol_i18n::tr("status.connect_remember")
+                })
+                .on_click(
+                    cx.listener(move |view: &mut SettingsView, _ev, _window, cx| {
+                        tracing::info!(
+                            target: "app::ui",
+                            instance_id = %instance_id,
+                            "confirm host candidate from status page"
+                        );
+                        view.core.send(crate::state::CoreCommand::ConfirmHost {
+                            instance_id: instance_id.clone(),
+                        });
+                        view.commit_config(xcontrol_i18n::tr("label.confirmed_host"), |config| {
+                            config.net.confirmed_host = Some(instance_id.clone());
+                            Ok(())
+                        });
+                        cx.notify();
+                    }),
+                );
+            card = card.child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.))
                             .child(SharedString::from(label))
-                            .text_size(px(12.))
+                            .text_size(px(12.5))
                             .text_color(if candidate.last_handshake_failed {
                                 theme.danger
                             } else {
                                 theme.foreground
                             }),
                     )
-                    .child(
-                        Button::new(("status-confirm-host", index))
-                            .label(if candidate.confirmed {
-                                xcontrol_i18n::tr("status.confirmed_reconnect")
-                            } else {
-                                xcontrol_i18n::tr("status.connect_remember")
-                            })
-                            .on_click(cx.listener(
-                                move |view: &mut SettingsView, _ev, _window, cx| {
-                                    tracing::info!(target: "app::ui", instance_id = %instance_id,
-                                    "状态页：确认候选主控（FR-5.5）——立即直连 + 记忆落盘");
-                                    view.core.send(crate::state::CoreCommand::ConfirmHost {
-                                        instance_id: instance_id.clone(),
-                                    });
-                                    // 持久化（net.confirmed_host）：走 commit_config
-                                    // 框架（落盘 + RuntimeConfigUpdate 传播共享单元）。
-                                    view.commit_config(
-                                        xcontrol_i18n::tr("label.confirmed_host"),
-                                        |config| {
-                                            config.net.confirmed_host = Some(instance_id.clone());
-                                            Ok(())
-                                        },
-                                    );
-                                    cx.notify();
-                                },
-                            )),
-                    ),
+                    .child(btn),
             );
         }
-        page = page.child(section);
+        page = page.child(
+            v_flex()
+                .gap_2()
+                .child(kit::section_title(
+                    xcontrol_i18n::tr("status.candidates_hint"),
+                    &theme,
+                ))
+                .child(card),
+        );
     }
 
     // 运行时等待相提示（FR-6.3：向导跳过后进程待命状态可见）。
     if view.runtime_pending {
         page = page.child(
-            div()
-                .child(xcontrol_i18n::tr("status.runtime_pending"))
-                .text_size(px(12.))
-                .text_color(muted),
+            kit::card(&theme).child(
+                div()
+                    .child(xcontrol_i18n::tr("status.runtime_pending"))
+                    .text_size(px(12.))
+                    .text_color(theme.muted_foreground),
+            ),
         );
     }
     page
@@ -185,7 +252,7 @@ pub(super) fn render(
 
 /// 快照 → (标签, 值, 是否错误色) 行序列（渲染顺序 = 状态页信息顺序）。
 fn rows(state: &AppState) -> Vec<(String, String, bool)> {
-    let idle = SharedString::from("-");
+    let idle = "-";
     vec![
         (
             xcontrol_i18n::tr("status.row_role").to_owned(),
@@ -199,7 +266,7 @@ fn rows(state: &AppState) -> Vec<(String, String, bool)> {
         ),
         (
             xcontrol_i18n::tr("status.row_peer").to_owned(),
-            state.peer_name.clone().unwrap_or_else(|| idle.to_string()),
+            state.peer_name.clone().unwrap_or_else(|| idle.to_owned()),
             false,
         ),
         (
@@ -207,7 +274,7 @@ fn rows(state: &AppState) -> Vec<(String, String, bool)> {
             state
                 .session_id_hex
                 .clone()
-                .unwrap_or_else(|| idle.to_string()),
+                .unwrap_or_else(|| idle.to_owned()),
             false,
         ),
         (
@@ -231,33 +298,7 @@ fn rows(state: &AppState) -> Vec<(String, String, bool)> {
     ]
 }
 
-/// 单行：固定宽标签 + 值。
-fn row(
-    index: usize,
-    label: &str,
-    value: String,
-    value_color: gpui_kit::Hsla,
-    label_color: gpui_kit::Hsla,
-) -> gpui_kit::Div {
-    div()
-        .flex()
-        .flex_row()
-        .gap_2()
-        .child(
-            div()
-                .w(px(LABEL_WIDTH))
-                .child(SharedString::from(label.to_owned()))
-                .text_color(label_color),
-        )
-        .child(
-            div()
-                .id(("status-row", index))
-                .child(SharedString::from(value))
-                .text_color(value_color),
-        )
-}
-
-/// 角色显示名（FR-1.1：Host = 主控，Client = 从机；FR-6.5 文案表）。
+/// 角色显示名（FR-1.1：Host = 主控，Client = 工作机；FR-6.5 文案表）。
 fn role_label(role: Role) -> String {
     match role {
         Role::Host => xcontrol_i18n::tr("status.role_host").to_owned(),

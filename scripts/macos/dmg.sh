@@ -75,7 +75,7 @@ for bin in xcontrol-app xcontrol-cli; do
 done
 
 echo "==> 组装 bundle：$APP_BUNDLE"
-rm -rf "$APP_BUNDLE"
+rm -rf "$STAGING"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$BIN_DIR/xcontrol-app" "$BIN_DIR/xcontrol-cli" "$APP_BUNDLE/Contents/MacOS/"
 
@@ -121,8 +121,10 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "==> ad-hoc 签名 bundle（codesign --force --deep -s -）"
-codesign --force --deep -s - "$APP_BUNDLE"
+echo "==> ad-hoc 签名 bundle（由内而外，避免已废弃的 codesign --deep）"
+codesign --force -s - "$APP_BUNDLE/Contents/MacOS/xcontrol-cli"
+codesign --force -s - "$APP_BUNDLE/Contents/MacOS/xcontrol-app"
+codesign --force -s - "$APP_BUNDLE"
 codesign -dv --verbose=2 "$APP_BUNDLE" | head -8
 
 echo "==> 组装 DMG staging（XControl.app + /Applications 链接）"

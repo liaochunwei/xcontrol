@@ -79,12 +79,15 @@ pub struct PendingSlot {
 /// 消息入口：[`FileRefRx::on_announce`]（幂等整包）；失效入口：
 /// [`FileRefRx::invalidate`]（调用方在本机/远端新剪贴板同步时显式调用，
 /// docs/04 §8.2）。
+/// 已见来源代次表容量上限（覆盖多机交替通告去重，防内存无限增长）。
+const MAX_TRACKED_ORIGINS: usize = 16;
+
 #[derive(Debug, Clone)]
 pub struct FileRefRx {
     config: FileRefRxConfig,
     slot: Option<PendingSlot>,
-    /// 已见 `(origin_id, origin_seq)`（单值足够：同源 seq 单调，跨源覆盖即换值）。
-    last_seen: Option<([u8; 16], u32)>,
+    /// 按来源机器记录最大已见 `origin_seq`（有界表，防止交替来源重放旧清单）。
+    last_seen: Vec<([u8; 16], u32)>,
 }
 
 impl FileRefRx {
@@ -94,7 +97,7 @@ impl FileRefRx {
         Self {
             config,
             slot: None,
-            last_seen: None,
+            last_seen: Vec::new(),
         }
     }
 
@@ -111,6 +114,11 @@ impl FileRefRx {
     /// 此处的协商缩限（`config.max_total_bytes` < 宣称值）按策略拒绝
     /// （`Rejected`，非协议违规、不断连）。
     pub fn on_announce(&mut self, announce: FileRefAnnounce) -> FileRefVerdict {
+        if announce.entries.is_empty() {
+            return FileRefVerdict::Rejected {
+                reason: "空文件清单不允许入槽".to_owned(),
+            };
+        }
         if announce.total_bytes > self.config.max_total_bytes {
             return FileRefVerdict::Rejected {
                 reason: format!(
@@ -120,18 +128,23 @@ impl FileRefRx {
             };
         }
         let seen = (announce.origin_id, announce.origin_seq);
-        if let Some(last) = self.last_seen {
-            if last == seen {
+        if let Some((_, last_seq)) = self.last_seen.iter().find(|(id, _)| *id == seen.0) {
+            if *last_seq == seen.1 {
                 return FileRefVerdict::Duplicate;
             }
-            if last.0 == seen.0 && last.1 > seen.1 {
+            if *last_seq > seen.1 {
                 return FileRefVerdict::Rejected {
-                    reason: format!("过期清单：已见 seq {} > 来达 seq {}", last.1, seen.1),
+                    reason: format!("过期清单：已见 seq {} > 来达 seq {}", last_seq, seen.1),
                 };
             }
         }
         let fingerprint = manifest_fingerprint(&announce.entries);
-        self.last_seen = Some(seen);
+        if let Some(pos) = self.last_seen.iter().position(|(id, _)| *id == seen.0) {
+            self.last_seen.remove(pos);
+        } else if self.last_seen.len() >= MAX_TRACKED_ORIGINS {
+            self.last_seen.remove(0);
+        }
+        self.last_seen.push(seen);
         self.slot = Some(PendingSlot {
             transfer_id: announce.transfer_id,
             origin_id: announce.origin_id,
@@ -149,8 +162,10 @@ impl FileRefRx {
     }
 
     /// 代次失效（docs/04 §8.2）：本机或远端出现**任何**新剪贴板内容
-    /// （text/png/html/文件）时由调用方调用；返回被失效的槽（诊断用）。
+    /// （text/png/html/文件）时由调用方调用；清空已见去重表以允许新代次同源清单重新入槽，
+    /// 返回被失效的槽（诊断用）。
     pub fn invalidate(&mut self) -> Option<PendingSlot> {
+        self.last_seen.clear();
         self.slot.take()
     }
 }
@@ -187,7 +202,13 @@ pub fn build_manifest(
             });
         }
     }
-    let total_bytes = entries.iter().map(|entry| entry.size).sum();
+    let total_bytes = entries
+        .iter()
+        .try_fold(0u64, |acc, entry| acc.checked_add(entry.size))
+        .ok_or(ProtoError::FileTotalBytesExceeded {
+            total_bytes: u64::MAX,
+            max: FileRefAnnounce::DEFAULT_MAX_TOTAL_BYTES,
+        })?;
     Ok(Some(FileRefAnnounce {
         transfer_id,
         origin_id,

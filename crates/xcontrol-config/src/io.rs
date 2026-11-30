@@ -65,6 +65,9 @@ pub fn save(config: &Config, path: &Path) -> Result<(), ConfigError> {
 /// 临时文件命名 `<目标文件名>.<pid>.tmp`——同进程串行 save 复用同名临时文件
 /// （创建即截断）；失败路径尽力清理临时文件，不残留垃圾。
 fn write_atomic(path: &Path, text: &str) -> Result<(), ConfigError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -72,12 +75,17 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), ConfigError> {
             path: path.to_path_buf(),
             source: std::io::Error::other("配置路径缺少文件名"),
         })?;
-    let tmp = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
     let write_result = (|| -> Result<(), ConfigError> {
-        let mut file = fs::File::create(&tmp).map_err(|source| ConfigError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|source| ConfigError::Io {
+                path: tmp.clone(),
+                source,
+            })?;
         file.write_all(text.as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(|source| ConfigError::Io {

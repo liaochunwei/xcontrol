@@ -160,6 +160,8 @@ fn main() -> anyhow::Result<()> {
     xcontrol_i18n::set_language(
         xcontrol_i18n::Lang::parse(&config.general.language).unwrap_or(xcontrol_i18n::Lang::ZhCn),
     );
+    // 剪贴板允许格式（FR-4.4）：同步写入进程级过滤掩码。
+    xcontrol_app::clip_rt::set_allowed_formats(&config.clipboard.formats);
 
     // 日志装配（stdout fmt 层 + UI 环形缓冲 + 滚动文件 + EnvFilter；
     // 子系统命名 app::/session::/net::，脱敏与清理见 logging.rs 模块文档）。
@@ -170,25 +172,27 @@ fn main() -> anyhow::Result<()> {
         logs.clone(),
         &logging::LogSettings {
             level: effective_level,
-            file_dir: data_dir,
+            file_dir: data_dir.clone(),
         },
     )
     .context("日志装配失败")?;
     // LoggingGuard 绑定存活到 main 末尾：滚动文件 worker 提前 drop 会丢缓冲日志。
     match &config_path {
-        Some(path) => tracing::info!(target: "app::config", path = %path.display(), "配置已加载"),
-        None => tracing::info!(target: "app::config", "配置文件不存在，使用默认配置"),
+        Some(path) => {
+            tracing::info!(target: "app::config", path = %path.display(), "config loaded")
+        }
+        None => tracing::info!(target: "app::config", "config file not found; using defaults"),
     }
     if args.log_level.is_some() {
-        tracing::info!(target: "app::log", level = effective_level.as_str(),
-            "--log-level 覆盖 config [general].log_level");
+        tracing::debug!(target: "app::log", level = effective_level.as_str(),
+            "CLI --log-level overrides config");
     }
     if file_dir_missing {
         tracing::warn!(target: "app::log",
-            "无法定位数据目录（家目录不可得），滚动文件日志不启用（仅 stdout/UI）");
+            "data directory unavailable; file logging disabled");
     }
-    tracing::info!(target: "app::log", level = effective_level.as_str(),
-        "日志装配完成（stdout + UI 环形缓冲 + 滚动文件 daily rotation）");
+    tracing::debug!(target: "app::log", level = effective_level.as_str(),
+        "logging initialized");
 
     // 无显式模式（FR-6.3 无命令行使用，11-18-m4-ui）：配置驱动——role=host 主控
     // 监听；role=client 从机自动发现；配置缺失 → 向导流（supervisor 等待相，
@@ -206,7 +210,7 @@ fn main() -> anyhow::Result<()> {
         Some(mode) => mode.clone(),
         None if wizard => {
             tracing::info!(target: "app::main",
-                "无配置且无模式参数：进入首次运行向导（FR-6.3），运行时等待向导完成");
+                "starting first-run setup wizard");
             Mode::Client(None) // 等待相默认从机姿态（向导完成后按所选角色启动）
         }
         None => match config.role {
@@ -215,8 +219,8 @@ fn main() -> anyhow::Result<()> {
         },
     };
     if args.mode.is_none() && !wizard {
-        tracing::info!(target: "app::main", role = ?config.role,
-            "无模式参数：按 config.role 启动（FR-6.3 配置驱动语义）");
+        tracing::debug!(target: "app::main", role = ?config.role,
+            "starting in configured role");
     }
 
     let role = match mode {
@@ -224,7 +228,13 @@ fn main() -> anyhow::Result<()> {
         Mode::Client(_) => Role::Client,
     };
     let display_name = resolve_display_name(args.name.as_deref());
-    tracing::info!(target: "app::main", name = %display_name, "进程身份显示名就绪");
+    let instance_id = load_or_create_instance_id(data_dir.as_deref());
+    tracing::info!(
+        target: "app::main",
+        name = %display_name,
+        instance_id = %state::hex(&instance_id),
+        "instance ready"
+    );
     let bus = StateBus::new(state::AppState {
         role,
         conn: ConnState::Idle,
@@ -233,9 +243,16 @@ fn main() -> anyhow::Result<()> {
 
     match mode {
         Mode::Loopback => run_loopback(Arc::clone(&bus), logs, &args),
-        Mode::Host | Mode::Client(_) => {
-            run_tcp(Arc::clone(&bus), logs, config, config_path, &args, wizard)
-        }
+        Mode::Host | Mode::Client(_) => run_tcp(
+            Arc::clone(&bus),
+            logs,
+            config,
+            config_path,
+            &args,
+            wizard,
+            display_name,
+            instance_id,
+        ),
     }
 }
 
@@ -255,7 +272,8 @@ fn run_loopback(bus: Arc<StateBus>, logs: LogBuffer, args: &Args) -> anyhow::Res
 
     // 命令通道（docs/06 §6）：发送端面向 UI/托盘（M4 托盘动作经此下发），
     // 接收端归回环驱动线程——通道契约由单测驱动验证。
-    let (command_tx, command_rx) = tokio::sync::mpsc::channel::<state::CoreCommand>(16);
+    let (command_tx, command_rx) =
+        tokio::sync::mpsc::channel::<state::CoreCommand>(state::COMMAND_CHANNEL_BUFFER);
     let command_handle = state::CoreHandle::new(command_tx);
     let driver = loopback::start(Arc::clone(&bus), command_rx, psk, identity, auto_quit);
     match auto_quit {
@@ -270,11 +288,13 @@ fn run_loopback(bus: Arc<StateBus>, logs: LogBuffer, args: &Args) -> anyhow::Res
             Ok(())
         }
         None => {
-            tracing::info!(target: "app::main",
-                "回环演示（窗口模式）：关闭窗口不退出进程（QuitMode::Explicit），托盘/Ctrl+C 退出");
+            tracing::debug!(target: "app::main",
+                "starting windowed loopback demo");
             // 回环演示窗口：状态页 + 日志页 + 设置页路由均可用；配置面为默认值
             // （演示进程码/角色来自 CLI，RuntimeConfigUpdate 仅日志级别立即生效
             // ——loopback.rs 消费分支），不落盘（config_path None）。
+            let config_cell: state::SharedConfig =
+                Arc::new(std::sync::Mutex::new(Config::default()));
             ui::run_window(
                 bus,
                 logs,
@@ -282,7 +302,7 @@ fn run_loopback(bus: Arc<StateBus>, logs: LogBuffer, args: &Args) -> anyhow::Res
                     title: ui::title_loopback(),
                     auto_quit: None,
                     core: command_handle,
-                    config: Config::default(),
+                    config: config_cell,
                     config_path: None,
                     wizard: false,
                     open_at_start: true,
@@ -310,6 +330,7 @@ fn run_loopback(bus: Arc<StateBus>, logs: LogBuffer, args: &Args) -> anyhow::Res
 /// 解析码 → 派生 PSK → 按 config.role 进入正常循环。UI 侧向导完成时只发
 /// `RuntimeConfigUpdate`（等待相退出即按 config.role 定角色，不再叠加 SwitchRole
 /// ——双命令会造成二次翻转）。
+#[allow(clippy::too_many_arguments)]
 fn run_tcp(
     bus: Arc<StateBus>,
     logs: LogBuffer,
@@ -317,24 +338,17 @@ fn run_tcp(
     config_path: Option<PathBuf>,
     args: &Args,
     wizard: bool,
+    display_name: String,
+    instance_id: [u8; 16],
 ) -> anyhow::Result<()> {
-    // 共享配置单元（docs/06 §4.1）：supervisor/会话循环的配置事实源；初始值 =
-    // 启动时加载的 config（向导完成后被 RuntimeConfigUpdate 覆盖）。
+    // 共享配置单元（docs/06 §4.1）：supervisor/会话循环/设置窗口的配置事实源；
+    // 初始值 = 启动时加载的 config（向导完成或设置改动后被 RuntimeConfigUpdate 覆盖）。
     let config_cell: state::SharedConfig = Arc::new(std::sync::Mutex::new(config.clone()));
 
-    // 安全码解析：`--code` 优先；否则配置指向的存储后端。失败时的分流：
-    // 向导流（wizard）→ 等待相（码由向导提供后重试）；CLI 路径 → 硬错误
-    // （历史语义：明确提示用 --code，不留静默无码运行时）。
-    // 向导流（无 config + 无 --code）**跳过存储探测**：等待相的码由向导提供，
-    // 提前读默认 keychain 引用会在 macOS 钥匙串 ACL 授权弹窗上同步阻塞主线程
-    // （SecKeychainFindGenericPassword 等待用户放行——11-19-m6-release 实测：
-    // 既有 "xcontrol" 条目 + 新构建二进制 → 弹窗挂起，窗口/托盘永不装配；
-    // 无码启动路径本就无需读存储）。配置存在时的 keychain 读取保持原路径——
-    // 首次访问弹窗是 macOS 语义（用户放行一次后记忆）。
     let secrets = if wizard && args.code.is_none() {
         None
     } else {
-        resolve_secrets(args.code.as_deref(), &config)
+        resolve_secrets(args.code.as_deref(), &config, &instance_id)
     };
     if secrets.is_none() && !wizard {
         anyhow::bail!(
@@ -349,15 +363,20 @@ fn run_tcp(
     // 连上即判定已有实例——记 warn 后照常运行（锁 + IPC 唤起已有实例窗口移交
     // M5/M6；macOS Dock reopen 已由 on_reopen 覆盖）。
     if probe_existing_instance(config.net.port) {
-        tracing::warn!(target: "app::main", port = config.net.port,
-            "检测到本机端口已被占用（疑似已有 XControl 实例在运行）：本次启动继续，\
-             完整单实例锁 + IPC 唤起移交 M5/M6（docs/06 §4.1）");
+        tracing::warn!(
+            target: "app::main",
+            port = config.net.port,
+            "local port already in use; another XControl instance may be running"
+        );
     }
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("tokio 运行时创建失败")?;
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder.enable_all();
+    if args.headless {
+        // headless 模式控制工作线程数以降低常驻 RSS（NFR-6）。
+        rt_builder.worker_threads(2);
+    }
+    let runtime = rt_builder.build().context("tokio 运行时创建失败")?;
 
     let auto_quit = args.auto_quit_ms.map(Duration::from_millis);
     // 向导流目标配置路径（11-18-m4-ui check 修复）：load_config 对缺失文件返回
@@ -386,14 +405,15 @@ fn run_tcp(
     // 运行时 supervisor（tokio 任务）：持有命令通道接收端与角色生命周期——
     // 角色切换/配置重建在任务内进行（ui 窗口/命令发送端不受影响）。
     let deps = RuntimeDeps {
-        config: config_cell,
+        config: Arc::clone(&config_cell),
         args_code: args.code.clone(),
         secrets: secrets.map(|(code, psk)| (code, psk, config.security_code_ref.clone())),
         manual_addr: match &args.mode {
             Some(Mode::Client(addr)) => *addr,
             _ => None,
         },
-        display_name: resolve_display_name(args.name.as_deref()),
+        display_name,
+        instance_id,
         no_discover: args.no_discover,
         headless: args.headless,
     };
@@ -405,14 +425,14 @@ fn run_tcp(
     // 服务器/SSH 无显示场景的验收形态：`--headless --host --code …
     // --auto-quit-ms 5000`（无 DISPLAY/WAYLAND_DISPLAY 环境运行 + 干净退出）。
     if args.headless {
-        tracing::info!(target: "app::main", "headless 模式（FR-6.4）：跳过窗口/托盘/gpui 初始化，纯会话运行时");
+        tracing::info!(target: "app::main", "starting in headless mode");
         let quit_handle = command_handle;
         if let Some(limit) = auto_quit {
             // auto-quit 看门狗（std 线程）：到点关闭命令通道 → supervisor 收束
             // → block_on 返回 → 干净退出（exit 0）。
             std::thread::spawn(move || {
                 std::thread::sleep(limit);
-                tracing::info!(target: "app::main", "headless auto-quit 到点，退出进程");
+                tracing::info!(target: "app::main", "headless auto-quit timer elapsed; exiting");
                 drop(quit_handle);
             });
         }
@@ -421,7 +441,7 @@ fn run_tcp(
         runtime
             .block_on(supervisor)
             .map_err(|error| anyhow::anyhow!("运行时 supervisor 异常退出：{error}"))?;
-        tracing::info!(target: "app::main", "headless 运行时已收束，进程退出");
+        tracing::info!(target: "app::main", "headless runtime exited");
         runtime.shutdown_timeout(Duration::from_millis(500));
         return Ok(());
     }
@@ -436,7 +456,7 @@ fn run_tcp(
             title,
             auto_quit,
             core: command_handle,
-            config,
+            config: config_cell,
             config_path: window_config_path,
             wizard,
             open_at_start,
@@ -505,6 +525,8 @@ struct RuntimeDeps {
     /// CLI 手动从机地址（角色往返后恢复原路径）。
     manual_addr: Option<SocketAddr>,
     display_name: String,
+    /// 本机持久化 16B 实例 UUID（docs/02 §3.1 盐源 & §4.2 ScreenInfo.owner）。
+    instance_id: [u8; 16],
     no_discover: bool,
     /// CLI `--headless`（无 UI 运行时，FR-6.4）：只影响与界面相关的启动动作
     /// ——辅助功能引导只告警、不请求系统引导框（`guide_accessibility_at_startup`）。
@@ -518,6 +540,11 @@ impl RuntimeDeps {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// 强制失效已缓存的 PSK（安全码原地轮换或引用变化时调用）。
+    fn invalidate_secrets(&mut self) {
+        self.secrets = None;
     }
 
     /// 确保安全码/PSK 就绪（每轮 supervisor 重建前调用）：
@@ -537,19 +564,19 @@ impl RuntimeDeps {
             }
             tracing::info!(target: "app::main",
                 old_ref = %resolved_ref, new_ref = %config.security_code_ref,
-                "安全码引用变更（docs/07 §3.3 换码协议）：作废 PSK 缓存，按新引用重新解析派生");
+                "security code ref changed; invalidating PSK cache");
             self.secrets = None;
         }
-        match resolve_secrets(self.args_code.as_deref(), &config) {
+        match resolve_secrets(self.args_code.as_deref(), &config, &self.instance_id) {
             Some((code, psk)) => {
-                tracing::info!(target: "app::main",
-                    "安全码就绪：PSK 已派生（argon2 进程内一次，docs/02 §3.1）");
+                tracing::debug!(target: "app::main",
+                    "PSK derived from security code");
                 self.secrets = Some((code, psk, config.security_code_ref.clone()));
                 true
             }
             None => {
                 tracing::warn!(target: "app::main",
-                    "安全码不可用（--code 未提供且存储后端读取失败）；等待向导/设置提供");
+                    "security code unavailable; waiting for setup");
                 false
             }
         }
@@ -584,7 +611,7 @@ async fn supervise_runtime(
     // 内生效即首次启动）——
     if deps.secrets.is_none() {
         tracing::info!(target: "app::main",
-            "运行时等待相：无安全码可用，等待首次运行向导/设置页提供（FR-6.3）");
+            "runtime waiting for security code");
         loop {
             match rx.recv().await {
                 Some(state::CoreCommand::RuntimeConfigUpdate(config)) => {
@@ -596,6 +623,7 @@ async fn supervise_runtime(
                         xcontrol_i18n::Lang::parse(&config.general.language)
                             .unwrap_or(xcontrol_i18n::Lang::ZhCn),
                     );
+                    xcontrol_app::clip_rt::set_allowed_formats(&config.clipboard.formats);
                     if deps.ensure_secrets() {
                         // 等待相退出即按新 config 定角色（向导不再叠加 SwitchRole
                         // ——双命令语义会二次翻转，见 run_tcp 文档）。
@@ -604,25 +632,40 @@ async fn supervise_runtime(
                             Role::Client => RuntimeMode::Client(None),
                         };
                         tracing::info!(target: "app::main", role = ?mode,
-                            "向导/设置提供配置：安全码就绪，按所选角色进入运行时（FR-6.3 完成）");
+                            "setup completed; starting runtime");
                         break;
                     }
                 }
+                Some(state::CoreCommand::SecurityCodeRotated) => {
+                    deps.invalidate_secrets();
+                    if deps.ensure_secrets() {
+                        let config = deps.config_snapshot();
+                        mode = match config.role {
+                            Role::Host => RuntimeMode::Host,
+                            Role::Client => RuntimeMode::Client(None),
+                        };
+                        break;
+                    }
+                }
+                Some(state::CoreCommand::QuitApp) => {
+                    tracing::info!(target: "app::main", "quit received while waiting; exiting");
+                    return;
+                }
                 Some(state::CoreCommand::SwitchRole) => {
-                    tracing::info!(target: "app::main", "等待相收到角色切换：记账翻转（运行时未启动）");
+                    tracing::debug!(target: "app::main", "role switched while waiting");
                     mode = mode.flipped();
                 }
                 Some(state::CoreCommand::ConfirmHost { instance_id }) => {
                     // 候选确认（FR-5.5）在等待相到达：无发现循环在跑——留痕忽略
                     //（发现循环启动后由共享配置/命令承接）。
                     tracing::debug!(target: "app::main", instance_id = %instance_id,
-                        "等待相收到候选确认（FR-5.5）：运行时未启动，留痕忽略");
+                        "ignoring host confirm while waiting");
                 }
                 Some(other) => {
-                    tracing::debug!(target: "app::main", ?other, "等待相收到命令（留痕忽略）");
+                    tracing::debug!(target: "app::main", ?other, "ignoring command while waiting");
                 }
                 None => {
-                    tracing::info!(target: "app::main", "命令通道关闭（UI 已退出），等待相收尾");
+                    tracing::debug!(target: "app::main", "command channel closed while waiting");
                     return;
                 }
             }
@@ -651,58 +694,79 @@ async fn supervise_runtime(
         // 本轮配置快照（docs/06 §4.1：每轮重建读最新单元——RuntimeConfigUpdate
         // / RoleSwitch / ConfigReload 后的下一轮都按新值装配）。
         let config = deps.config_snapshot();
-        // 安全码/PSK 就绪判定（每轮重建前）：引用变化时按新引用重解析重派生
+        // 安全码/PSK 就绪判定（每轮重建前）：引用变化或原地轮换时重解析重派生
         // （docs/07 §3.3 换码协议——会话循环已断开旧会话，这里供给新 PSK）。
-        // 解析失败（存储后端临时不可用）：等待后重试，不用旧 PSK 重建
-        //（换码半途的 PSK 混用会话必败）。
+        // 解析失败（存储后端临时不可用）：select 等待新命令或 2s 后重试，确保
+        // 不会阻塞命令通道消费或阻止干净退出。
         if !deps.ensure_secrets() {
-            tracing::warn!(target: "app::main", "安全码未就绪：2s 后重试（等待向导/设置/存储后端恢复）");
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tracing::warn!(target: "app::main", "security code not ready; retrying in 2s");
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                cmd = rx.recv() => match cmd {
+                    Some(state::CoreCommand::RuntimeConfigUpdate(new_cfg)) => {
+                        state::store_shared_config(&deps.config, &new_cfg);
+                        crate::logging::set_level(new_cfg.general.log_level);
+                        xcontrol_i18n::set_language(
+                            xcontrol_i18n::Lang::parse(&new_cfg.general.language)
+                                .unwrap_or(xcontrol_i18n::Lang::ZhCn),
+                        );
+                        xcontrol_app::clip_rt::set_allowed_formats(&new_cfg.clipboard.formats);
+                        deps.invalidate_secrets();
+                    }
+                    Some(state::CoreCommand::SecurityCodeRotated) => {
+                        deps.invalidate_secrets();
+                    }
+                    Some(state::CoreCommand::SwitchRole) => {
+                        mode = mode.flipped();
+                    }
+                    Some(state::CoreCommand::QuitApp) | None => {
+                        tracing::info!(target: "app::main", "quit received while waiting for security code");
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
             continue;
         }
 
         // 会话运行体：命令通道接收端随调用移入、随返回值交还（角色切换时
         // supervisor 复用同一通道——UI/托盘的 CoreHandle 恒指向同一发送端）。
-        // Err 分支不可达（运行体自行消化会话级错误并日志化，规则 4）——
-        // `unreachable_run_session_error` 兜底以 SessionClosed 收束类型面。
         let (end, rx_back) = match mode {
             RuntimeMode::Host => {
-                // 自动通告（docs/02 §2.1，FR-5.2 通告侧）：按需启动（角色往返
-                // 重建）；--no-discover 全关；层级开关取 config net.discovery。
-                // 失败告警降级（仅监听不通告，规则 4）。
                 let secrets = match &deps.secrets {
                     Some((_, psk, _)) => *psk,
                     None => {
-                        tracing::error!(target: "app::main", "主控启动缺少 PSK（不可达：等待相已确保）");
+                        tracing::error!(target: "app::main", "host startup missing PSK");
                         return;
                     }
                 };
-                if announcer.is_none() && !deps.no_discover {
-                    // service_port 依赖实际绑定结果——先监听再启动通告
-                    //（与 M3 首装顺序一致：bound.local_addr.port()）。
-                    let bind = SocketAddr::from(([0, 0, 0, 0], config.net.port));
-                    let identity = runtime_identity(&deps.display_name);
-                    match session_rt::host_listen(session_rt::HostOptions {
-                        bind,
-                        psk: secrets,
-                        identity: identity.clone(),
-                        throttle: xcontrol_net::ThrottleConfig::default(),
-                        keymap: config.keymap.clone(),
-                        hotkeys: config.hotkeys.clone(),
-                        // FR-5.4 白名单直传 serve 层（accept 后握手前过滤）。
-                        allowlist: config.net.allowlist.clone(),
-                        discovery: config.net.discovery.clone(),
-                    })
-                    .await
-                    {
-                        Ok(bound) => {
-                            tracing::info!(target: "app::main", addr = %bound.local_addr,
-                                "主控就绪：等待从机握手（窗口关闭不退出进程，托盘/Ctrl+C 收尾）");
+                if deps.no_discover {
+                    tracing::debug!(target: "app::discover", "discovery announcements disabled (--no-discover)");
+                }
+                let bind = SocketAddr::from(([0, 0, 0, 0], config.net.port));
+                let identity = runtime_identity(&deps.display_name, deps.instance_id);
+                match session_rt::host_listen(session_rt::HostOptions {
+                    bind,
+                    psk: secrets,
+                    identity: identity.clone(),
+                    throttle: xcontrol_net::ThrottleConfig::default(),
+                    keymap: config.keymap.clone(),
+                    hotkeys: config.hotkeys.clone(),
+                    // FR-5.4 白名单直传 serve 层（accept 后握手前过滤）。
+                    allowlist: config.net.allowlist.clone(),
+                    discovery: config.net.discovery.clone(),
+                })
+                .await
+                {
+                    Ok(bound) => {
+                        tracing::info!(target: "app::main", addr = %bound.local_addr,
+                            "host ready and listening");
+                        if announcer.is_none() && !deps.no_discover {
                             let opts = xcontrol_net::AnnouncerOptions {
                                 discovery_port: config.net.port,
                                 service_port: bound.local_addr.port(),
                                 name: deps.display_name.clone(),
-                                instance_id: DEMO_INSTANCE_UUID,
+                                instance_id: deps.instance_id,
                                 caps: identity.caps.bits(),
                                 mdns: config.net.discovery.contains(&DiscoveryMethod::Mdns),
                                 beacon: config.net.discovery.contains(&DiscoveryMethod::Beacon),
@@ -712,66 +776,45 @@ async fn supervise_runtime(
                             };
                             announcer = match xcontrol_net::Announcer::start(opts).await {
                                 Ok(started) => {
-                                    tracing::info!(target: "app::discover",
+                                    tracing::debug!(target: "app::discover",
                                         mdns = config.net.discovery.contains(&DiscoveryMethod::Mdns),
                                         beacon = config.net.discovery.contains(&DiscoveryMethod::Beacon),
                                         port = config.net.port,
-                                        "通告开启：mDNS + beacon（5s→60s 满配对切换）");
+                                        "discovery announcements enabled");
                                     Some(Arc::new(started))
                                 }
                                 Err(error) => {
                                     tracing::warn!(target: "app::discover", %error,
-                                        "通告启动失败（降级为仅监听；--no-discover 可显式关闭）");
+                                        "failed to start discovery announcements; listening only");
                                     None
                                 }
                             };
-                            bound
-                                .run_session(Arc::clone(&bus), rx, announcer.clone(), deps.config.clone())
-                                .await
-                                .unwrap_or_else(|error| {
-                                    tracing::error!(target: "session::rt", %error, "主控会话循环退出");
-                                    unreachable_run_session_error()
-                                })
                         }
-                        Err(error) => {
-                            tracing::error!(target: "app::main", %error, "主控监听失败（运行时收尾）");
-                            // 监听失败：通道未移入会话体，原样归还（外层收尾）。
-                            (session_rt::SessionEnd::SessionClosed, rx)
-                        }
+                        bound
+                            .run_session(
+                                Arc::clone(&bus),
+                                rx,
+                                announcer.clone(),
+                                deps.config.clone(),
+                            )
+                            .await
+                            .unwrap_or_else(|error| {
+                                tracing::error!(target: "session::rt", %error, "host session loop exited with error");
+                                unreachable_run_session_error()
+                            })
                     }
-                } else {
-                    if deps.no_discover {
-                        tracing::info!(target: "app::discover", "--no-discover：通告关闭（仅监听）");
-                    }
-                    let bind = SocketAddr::from(([0, 0, 0, 0], config.net.port));
-                    let identity = runtime_identity(&deps.display_name);
-                    match session_rt::host_listen(session_rt::HostOptions {
-                        bind,
-                        psk: secrets,
-                        identity,
-                        throttle: xcontrol_net::ThrottleConfig::default(),
-                        keymap: config.keymap.clone(),
-                        hotkeys: config.hotkeys.clone(),
-                        allowlist: config.net.allowlist.clone(),
-                        discovery: config.net.discovery.clone(),
-                    })
-                    .await
-                    {
-                        Ok(bound) => {
-                            tracing::info!(target: "app::main", addr = %bound.local_addr,
-                                "主控就绪：等待从机握手（窗口关闭不退出进程，托盘/Ctrl+C 收尾）");
-                            bound
-                                .run_session(Arc::clone(&bus), rx, announcer.clone(), deps.config.clone())
-                                .await
-                                .unwrap_or_else(|error| {
-                                    tracing::error!(target: "session::rt", %error, "主控会话循环退出");
-                                    unreachable_run_session_error()
-                                })
-                        }
-                        Err(error) => {
-                            tracing::error!(target: "app::main", %error, "主控监听失败（运行时收尾）");
-                            (session_rt::SessionEnd::SessionClosed, rx)
-                        }
+                    Err(error) => {
+                        let reason = format!("主控监听失败：{error}");
+                        tracing::error!(target: "app::main", %error, "host bind failed");
+                        bus.report(|state| {
+                            state.conn = ConnState::Disconnected {
+                                reason: reason.clone(),
+                            };
+                            state.last_error = Some(reason);
+                        });
+                        bus.flush();
+                        // 监听失败：通道未移入会话体，原样归还（外层收尾）。
+                        (session_rt::SessionEnd::SessionClosed, rx)
                     }
                 }
             }
@@ -780,23 +823,38 @@ async fn supervise_runtime(
                 if let Some(started) = announcer.take() {
                     started.stop();
                 }
-                let identity = runtime_identity(&deps.display_name);
+                let identity = runtime_identity(&deps.display_name, deps.instance_id);
                 let (secrets, code) = match &deps.secrets {
                     Some((code, psk, _)) => (*psk, code.clone()),
                     None => {
-                        tracing::error!(target: "app::main", "从机启动缺少安全码（不可达：等待相已确保）");
+                        tracing::error!(target: "app::main", "client startup missing security code");
                         return;
                     }
                 };
                 match addr.or(deps.manual_addr) {
                     Some(addr) => {
-                        // 手动路径（FR-5.2 手动）：直连 + 断线退避重连（FR-5.3）。
+                        // 手动路径（FR-5.2 手动）：先 1-shot UDP `XCP1?` 探测目标主控的
+                        // instance_id 以按 docs/02 §3.1 派生真实 per-host PSK；主控关闭
+                        // 发现或同机测试时回退本机派生 PSK。
+                        let manual_psk = match probe_host_instance_id(addr).await {
+                            Some(host_id) if host_id != deps.instance_id => {
+                                let code_owned = code.expose().to_owned();
+                                tokio::task::spawn_blocking(move || {
+                                    xcontrol_net::derive_psk(&code_owned, &host_id)
+                                })
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .unwrap_or(secrets)
+                            }
+                            _ => secrets,
+                        };
                         tracing::info!(target: "app::main", %addr,
-                            "从机手动直连（断线自动重连，FR-5.3；错误码握手将被拒绝并记录）");
+                            "client connecting directly");
                         session_rt::client_session(
                             session_rt::ClientOptions {
                                 addr,
-                                psk: secrets,
+                                psk: manual_psk,
                                 identity,
                                 throttle: xcontrol_net::ThrottleConfig::default(),
                                 keymap: config.keymap.clone(),
@@ -808,7 +866,7 @@ async fn supervise_runtime(
                         )
                         .await
                         .unwrap_or_else(|error| {
-                            tracing::error!(target: "session::rt", %error, "从机会话退出");
+                            tracing::error!(target: "session::rt", %error, "client session exited with error");
                             unreachable_run_session_error()
                         })
                     }
@@ -821,7 +879,7 @@ async fn supervise_runtime(
                         let tcp_fallback = config.net.discovery.contains(&DiscoveryMethod::Scan);
                         tracing::info!(target: "app::main", port = config.net.port,
                             mdns, udp, tcp_fallback,
-                            "从机自动发现模式（层开关取 config net.discovery，docs/02 §2.2）");
+                            "client discovery mode started");
                         session_rt::client_discover(
                             session_rt::DiscoverOptions {
                                 discovery_port: config.net.port,
@@ -845,7 +903,7 @@ async fn supervise_runtime(
                         )
                         .await
                         .unwrap_or_else(|error| {
-                            tracing::error!(target: "session::rt", %error, "从机发现循环退出");
+                            tracing::error!(target: "session::rt", %error, "client discovery loop exited with error");
                             unreachable_run_session_error()
                         })
                     }
@@ -855,24 +913,25 @@ async fn supervise_runtime(
         rx = rx_back;
 
         match end {
-            session_rt::SessionEnd::SessionClosed => {
-                tracing::info!(target: "app::main", "运行时收尾（命令通道关闭/监听停止）");
+            session_rt::SessionEnd::SessionClosed | session_rt::SessionEnd::Quit => {
+                tracing::info!(target: "app::main", "runtime stopped");
                 break;
             }
             session_rt::SessionEnd::RoleSwitch => {
                 tracing::info!(target: "app::main", from = ?mode,
-                    "托盘角色切换：停当前运行时 → 翻转角色 → 重建（FR-1.1）");
+                    "switching role and restarting runtime");
                 mode = mode.flipped();
             }
             session_rt::SessionEnd::ConfigReload => {
-                // net 段变化的重建（docs/06 §4.1）：旧通告器按旧端口/层开关广播
-                //——先停，下一轮主控分支按共享单元最新值重启（否则换端口后仍
-                // 通告旧 service_port，从机按旧地址握手必败）。
+                // net 段变化或安全码轮换的重建（docs/06 §4.1 / docs/07 §3.3）：
+                // 停旧通告器并作废 PSK 缓存（即便 security_code_ref 字符串未变，
+                // 原地覆写新码后也必须重读重派生）。
                 if let Some(started) = announcer.take() {
                     started.stop();
                 }
+                deps.invalidate_secrets();
                 tracing::info!(target: "app::main", mode = ?mode,
-                    "配置重建（docs/06 §4.1）：按共享单元最新值重建运行时（同模式，通告器随重建重启）");
+                    "reloading runtime with updated config");
             }
         }
     }
@@ -924,10 +983,73 @@ fn resolve_display_name(arg: Option<&str>) -> String {
     "xcontrol".to_owned()
 }
 
-/// 身份构造（显示名来自 `--name`/主机名；instance id 用演示 UUID，逐设备
-/// UUID + 配置持久化属 M4，docs/02 §3.1）——运行时 supervisor 重建共用。
-fn runtime_identity(display_name: &str) -> xcontrol_core::session::Identity {
-    loopback::loopback_identity(display_name, DEMO_INSTANCE_UUID)
+/// 每设备持久化 16B 实例 UUID（`data_dir/instance_id`，32 位小写 hex；docs/02 §3.1 盐源 &
+/// §4.2 `ScreenInfo.owner` 跨机归属唯一性）。缺失或损坏时经 OS CSPRNG 生成并持久化。
+fn load_or_create_instance_id(data_dir: Option<&Path>) -> [u8; 16] {
+    if let Some(dir) = data_dir {
+        let path = dir.join("instance_id");
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Some(parsed) = parse_instance_id_hex(raw.trim())
+        {
+            return parsed;
+        }
+        let mut id = xcontrol_net::random_bytes::<16>();
+        if id == [0u8; 16] {
+            id[15] = 1;
+        }
+        if std::fs::create_dir_all(dir).is_ok() {
+            let _ = std::fs::write(&path, format!("{}\n", state::hex(&id)));
+        }
+        return id;
+    }
+    let mut id = xcontrol_net::random_bytes::<16>();
+    if id == [0u8; 16] {
+        id[15] = 1;
+    }
+    id
+}
+
+/// 解析 32 位 hex 实例 UUID（拒绝全零与非法字符）。
+fn parse_instance_id_hex(raw: &str) -> Option<[u8; 16]> {
+    if raw.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (idx, chunk) in raw.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out[idx] = u8::from_str_radix(s, 16).ok()?;
+    }
+    if out == [0u8; 16] { None } else { Some(out) }
+}
+
+/// 手动直连前的单次 UDP `XCP1?` 探测（200ms 超时）：从目标主控获取其公开 `instance_id`
+/// 以按 docs/02 §3.1 派生真实 per-host PSK；主控未开发现或超时则返回 `None`。
+async fn probe_host_instance_id(addr: SocketAddr) -> Option<[u8; 16]> {
+    let bind_addr: SocketAddr = if addr.is_ipv6() {
+        SocketAddr::from(([0u16; 8], 0))
+    } else {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    };
+    let sock = tokio::net::UdpSocket::bind(bind_addr).await.ok()?;
+    sock.send_to(&xcontrol_net::discovery::PROBE_MAGIC, addr)
+        .await
+        .ok()?;
+    let mut buf = [0u8; 512];
+    let (n, _) = tokio::time::timeout(Duration::from_millis(200), sock.recv_from(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    let beacon = xcontrol_net::discovery::Beacon::decode(&buf[..n])?;
+    if beacon.instance_id == [0u8; 16] {
+        None
+    } else {
+        Some(beacon.instance_id)
+    }
+}
+
+/// 身份构造（显示名来自 `--name`/主机名；`instance_id` 来自本机持久化 UUID）。
+fn runtime_identity(display_name: &str, instance_id: [u8; 16]) -> xcontrol_core::session::Identity {
+    loopback::loopback_identity(display_name, instance_id)
 }
 
 /// 安全码解析 + PSK 派生（`--code` 优先；否则走配置指向的存储后端）。
@@ -935,7 +1057,11 @@ fn runtime_identity(display_name: &str) -> xcontrol_core::session::Identity {
 /// 返回 `None` = 无码可用（向导等待相重试）；文案不含码内容
 /// （error-handling.md 红线 6）。PSK 派生（argon2）在此发生一次，结果由
 /// [`RuntimeDeps`] 缓存（docs/02 §3.1"派生一次"）。
-fn resolve_secrets(arg: Option<&str>, config: &Config) -> Option<(SecretCode, [u8; 32])> {
+fn resolve_secrets(
+    arg: Option<&str>,
+    config: &Config,
+    instance_id: &[u8; 16],
+) -> Option<(SecretCode, [u8; 32])> {
     let code = match arg {
         Some(code) => SecretCode::new(code),
         None => {
@@ -945,7 +1071,7 @@ fn resolve_secrets(arg: Option<&str>, config: &Config) -> Option<(SecretCode, [u
             store.retrieve().ok()?
         }
     };
-    let psk = xcontrol_net::derive_psk(code.expose(), &DEMO_INSTANCE_UUID).ok()?;
+    let psk = xcontrol_net::derive_psk(code.expose(), instance_id).ok()?;
     Some((code, psk))
 }
 

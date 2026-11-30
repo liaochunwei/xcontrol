@@ -322,7 +322,10 @@ impl MappingEngine {
             compile_custom(rule, index, &mut rules)?;
         }
         self.rules = rules;
-        self.passthrough = passthrough;
+        if self.passthrough != passthrough {
+            self.passthrough = passthrough;
+            self.reset();
+        }
         Ok(())
     }
 
@@ -330,6 +333,12 @@ impl MappingEngine {
     #[must_use]
     pub const fn passthrough(&self) -> bool {
         self.passthrough
+    }
+
+    /// 当前是否存在 pending（withheld 修饰键或缓存事件）。
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        !self.withheld.is_empty() || !self.cache.is_empty()
     }
 
     /// 状态机主入口：一条输入事件 → 注入事件序列（0..n 条，因果序）。
@@ -533,7 +542,6 @@ impl MappingEngine {
             });
             return out;
         }
-        // 无组合上下文：单键 drop / 单键重映射。
         if self.rules.key_drop.contains(&code) {
             return Vec::new();
         }
@@ -904,6 +912,13 @@ impl<S: InputSink> MappingSink<S> {
 
 impl<S: InputSink> InputSink for MappingSink<S> {
     fn inject(&mut self, event: &InputEvent) -> Result<(), SinkError> {
+        // 零分配快路径：直通模式，或无 pending 时的非按键/重复事件（如高频鼠标移动/滚轮）。
+        if self.engine.passthrough()
+            || (!self.engine.has_pending()
+                && !matches!(event, InputEvent::Key { .. } | InputEvent::KeyRepeat { .. }))
+        {
+            return self.inner.inject(event);
+        }
         let produced = self.engine.step(event);
         // 逐条注入，尽力投递全部产出；失败只回报首错（error-handling.md §4：
         // 单次注入失败不中断事件流，由 apply_actions 计数）。

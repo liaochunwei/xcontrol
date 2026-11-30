@@ -26,6 +26,7 @@ pub fn validate(config: &Config) -> Result<(), Vec<ValidationError>> {
     validate_keymap(config, &mut errors);
     validate_hotkeys(config, &mut errors);
     validate_clipboard(config, &mut errors);
+    validate_file_transfer(config, &mut errors);
     if errors.is_empty() {
         Ok(())
     } else {
@@ -174,7 +175,7 @@ fn validate_layout(config: &Config, errors: &mut Vec<ValidationError>) {
             )),
         }
     }
-    // id 重复（O(n²)，条目量级为个位数屏幕）
+    // id 重复、自引用与循环引用检查
     for (index, screen) in screens.iter().enumerate() {
         if screens
             .iter()
@@ -185,6 +186,33 @@ fn validate_layout(config: &Config, errors: &mut Vec<ValidationError>) {
                 format!("layout.screens[{index}].id"),
                 format!("屏幕标识重复（{:?} 已出现过）", screen.id),
             ));
+        }
+        if screen.relative_to.as_deref() == Some(screen.id.as_str()) {
+            errors.push(ValidationError::new(
+                format!("layout.screens[{index}].relative_to"),
+                format!("屏幕 {:?} 不能引用自身作为 relative_to", screen.id),
+            ));
+            continue;
+        }
+        // 检测屏幕间环形 relative_to 引用
+        let mut cursor = screen.relative_to.as_deref();
+        let mut steps = 0usize;
+        while let Some(target_id) = cursor {
+            if target_id == screen.id {
+                errors.push(ValidationError::new(
+                    format!("layout.screens[{index}].relative_to"),
+                    format!("屏幕 {:?} 的 relative_to 存在循环引用", screen.id),
+                ));
+                break;
+            }
+            steps += 1;
+            if steps > screens.len() {
+                break;
+            }
+            cursor = screens
+                .iter()
+                .find(|other| other.id == target_id)
+                .and_then(|other| other.relative_to.as_deref());
         }
     }
 }
@@ -365,12 +393,14 @@ fn validate_mods_list(path: &str, mods: &[String], errors: &mut Vec<ValidationEr
         ));
         return;
     }
-    let mut seen: Vec<&str> = Vec::new();
-    for name in mods {
-        let name = name.as_str();
-        if name.trim().is_empty() {
+    let mut seen_keys: Vec<u16> = Vec::new();
+    for raw in mods {
+        let name = raw.trim();
+        if name.is_empty() {
             errors.push(ValidationError::new(path, "mods 中的键名不能为空"));
-        } else if !is_modifier_name(name) {
+            continue;
+        }
+        if !is_modifier_name(name) {
             errors.push(ValidationError::new(
                 path,
                 format!(
@@ -378,14 +408,17 @@ fn validate_mods_list(path: &str, mods: &[String], errors: &mut Vec<ValidationEr
                      简写 LCtrl/LMeta/LOpt/LWin 等，docs/03 §4.1）"
                 ),
             ));
+            continue;
         }
-        if seen.contains(&name) {
-            errors.push(ValidationError::new(
-                path,
-                format!("mods 中重复的修饰键 {name:?}（集合匹配语义下重复无意义）"),
-            ));
-        } else {
-            seen.push(name);
+        if let Some(code) = parse_key_name(name) {
+            if seen_keys.contains(&code) {
+                errors.push(ValidationError::new(
+                    path,
+                    format!("mods 中重复的修饰键 {name:?}（含别名重复，集合匹配语义下无意义）"),
+                ));
+            } else {
+                seen_keys.push(code);
+            }
         }
     }
 }
@@ -425,22 +458,43 @@ fn validate_hotkeys(config: &Config, errors: &mut Vec<ValidationError>) {
         ("hotkeys.prev", config.hotkeys.prev.as_str()),
         ("hotkeys.back_to_host", config.hotkeys.back_to_host.as_str()),
         ("hotkeys.pause", config.hotkeys.pause.as_str()),
+        (
+            "hotkeys.receive_files",
+            config.hotkeys.receive_files.as_str(),
+        ),
     ];
+    let mut normalized: Vec<(&str, Vec<String>, u16)> = Vec::new();
     for (path, value) in fields {
-        validate_hotkey(path, value, errors);
+        if let Some((mods, main_code)) = validate_hotkey(path, value, errors) {
+            if let Some((prev_path, _, _)) = normalized
+                .iter()
+                .find(|(_, prev_mods, prev_code)| *prev_code == main_code && *prev_mods == mods)
+            {
+                errors.push(ValidationError::new(
+                    path,
+                    format!("热键 {value:?} 与 {prev_path} 冲突（重复绑定）"),
+                ));
+            } else {
+                normalized.push((path, mods, main_code));
+            }
+        }
     }
 }
 
 /// 热键组合格式：`修饰键+主键`（如 `Ctrl+Alt+Right`）。
-/// 主键任意非空词元（平台键名归 xcontrol-input 校验）；修饰键必须已知且不重复。
-fn validate_hotkey(path: &str, raw: &str, errors: &mut Vec<ValidationError>) {
+/// 主键必须为可解析的非修饰语义键名；修饰键必须已知且不重复。
+fn validate_hotkey(
+    path: &str,
+    raw: &str,
+    errors: &mut Vec<ValidationError>,
+) -> Option<(Vec<String>, u16)> {
     let value = raw.trim();
     if value.is_empty() {
         errors.push(ValidationError::new(
             path,
             format!("热键不能为空（应为 修饰键+主键，如 {DEFAULT_HOTKEY_NEXT}）"),
         ));
-        return;
+        return None;
     }
     let parts: Vec<&str> = value.split('+').map(str::trim).collect();
     if parts.iter().any(|part| part.is_empty()) {
@@ -448,14 +502,16 @@ fn validate_hotkey(path: &str, raw: &str, errors: &mut Vec<ValidationError>) {
             path,
             format!("热键存在空段（多余或缺失的 '+'；当前 {value:?}）"),
         ));
-        return;
+        return None;
     }
     let Some((main, modifiers)) = parts.split_last() else {
         // 上一分支已拦截空串，此处防御性兜底
         errors.push(ValidationError::new(path, "热键不能为空"));
-        return;
+        return None;
     };
+    let mut valid = true;
     if modifiers.is_empty() {
+        valid = false;
         errors.push(ValidationError::new(
             path,
             format!(
@@ -463,15 +519,29 @@ fn validate_hotkey(path: &str, raw: &str, errors: &mut Vec<ValidationError>) {
             ),
         ));
     }
-    if is_modifier(main) {
+    let main_code = if is_modifier(main) {
+        valid = false;
         errors.push(ValidationError::new(
             path,
             format!("热键主键不能是修饰键（当前 {main:?}）"),
         ));
-    }
+        None
+    } else if let Some(code) = parse_key_name(main) {
+        Some(code)
+    } else {
+        valid = false;
+        errors.push(ValidationError::new(
+            path,
+            format!(
+                "热键主键无法解析（当前 {main:?}；可用 A–Z、F1–F24、Left/Right/Home 等语义键名）"
+            ),
+        ));
+        None
+    };
     let mut seen: Vec<&str> = Vec::new();
     for modifier in modifiers {
         if !HOTKEY_MODIFIERS.contains(modifier) {
+            valid = false;
             errors.push(ValidationError::new(
                 path,
                 format!(
@@ -481,6 +551,7 @@ fn validate_hotkey(path: &str, raw: &str, errors: &mut Vec<ValidationError>) {
             ));
         }
         if seen.contains(modifier) {
+            valid = false;
             errors.push(ValidationError::new(
                 path,
                 format!("重复的修饰键 {modifier:?}"),
@@ -488,6 +559,16 @@ fn validate_hotkey(path: &str, raw: &str, errors: &mut Vec<ValidationError>) {
         } else {
             seen.push(modifier);
         }
+    }
+    if valid && let Some(code) = main_code {
+        let mut canon_mods: Vec<String> = seen
+            .into_iter()
+            .map(|m| if m == "Super" { "Meta" } else { m }.to_owned())
+            .collect();
+        canon_mods.sort();
+        Some((canon_mods, code))
+    } else {
+        None
     }
 }
 
@@ -502,6 +583,38 @@ fn validate_clipboard(config: &Config, errors: &mut Vec<ValidationError>) {
             format!(
                 "超过上限（当前 {} 字节 > 上限 {MAX_CLIPBOARD_BYTES_LIMIT} 字节 = 64 MiB；FR-4.5 默认 16 MiB）",
                 config.clipboard.max_bytes
+            ),
+        ));
+    }
+    for (idx, fmt) in config.clipboard.formats.iter().enumerate() {
+        if config.clipboard.formats[..idx].contains(fmt) {
+            errors.push(ValidationError::new(
+                format!("clipboard.formats[{idx}]"),
+                format!("重复的剪贴板格式 {fmt:?}"),
+            ));
+        }
+    }
+}
+
+/// `[file_transfer]` 节校验：单清单上限需为正且 ≤ 64 GiB，确认阈值不得大于单清单上限。
+fn validate_file_transfer(config: &Config, errors: &mut Vec<ValidationError>) {
+    const MAX_FILE_TRANSFER_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+    let ft = &config.file_transfer;
+    if ft.max_bytes == 0 || ft.max_bytes > MAX_FILE_TRANSFER_BYTES {
+        errors.push(ValidationError::new(
+            "file_transfer.max_bytes",
+            format!(
+                "必须在 1..={MAX_FILE_TRANSFER_BYTES} 字节范围内（当前 {}）",
+                ft.max_bytes
+            ),
+        ));
+    }
+    if ft.confirm_threshold_bytes > ft.max_bytes {
+        errors.push(ValidationError::new(
+            "file_transfer.confirm_threshold_bytes",
+            format!(
+                "确认阈值 {} 不得超过单清单上限 {}",
+                ft.confirm_threshold_bytes, ft.max_bytes
             ),
         ));
     }

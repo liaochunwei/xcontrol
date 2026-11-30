@@ -154,20 +154,24 @@ impl<C: Clock> FileRx<C> {
 
     /// `FileChunk`：transfer 匹配（条目上下文由连接隐含——`FileChunk` 不带
     /// entry 字段，单连接串行一条目流）→ seq 判定 → 累计检查，全部通过才
-    /// 产出 `WriteChunk` 并归还信用（`SendAck`）。
-    pub fn on_chunk(&mut self, chunk: &FileChunk) -> Vec<FileRxAction> {
+    /// 产出 `WriteChunk` 并归还信用（`SendAck`）。按值接收以直接移交 `chunk.data`
+    /// （消除每 64KiB 块一次 clone）。
+    pub fn on_chunk(&mut self, chunk: FileChunk) -> Vec<FileRxAction> {
         let Some(active) = &mut self.active else {
             return vec![violation("未 begin_pull 先收到 chunk")];
         };
         if chunk.transfer_id != active.transfer_id {
             return vec![violation("chunk 的 transfer_id 与活动拉取不匹配")];
         }
-        // seq 判定：期望=接受；重复=去重忽略；跳号=乱序违规（docs/02 §4.6 规则 4）
-        let ahead = chunk.seq.wrapping_sub(active.next_seq);
-        if ahead >= SEQ_HALF_WINDOW {
+        if chunk.data.is_empty() {
+            return vec![violation("空 FileChunk（零长度载荷非法）")];
+        }
+        // seq 判定（u32 单调不回绕，docs/02 §4.6 规则 4）：
+        // chunk.seq < next_seq 重复忽略；chunk.seq > next_seq 跳号违规。
+        if chunk.seq < active.next_seq {
             return Vec::new();
         }
-        if ahead > 0 {
+        if chunk.seq > active.next_seq {
             return vec![violation(format!(
                 "seq 乱序：期望 {} 收到 {}（跳号）",
                 active.next_seq, chunk.seq
@@ -182,7 +186,7 @@ impl<C: Clock> FileRx<C> {
         }
         active.hasher.update(&chunk.data);
         active.received = new_len;
-        active.next_seq = active.next_seq.wrapping_add(1);
+        active.next_seq = active.next_seq.saturating_add(1);
         active.last_chunk_ms = self.clock.now_ms();
         let entry = active.entry;
         let transfer_id = active.transfer_id;
@@ -191,7 +195,7 @@ impl<C: Clock> FileRx<C> {
             FileRxAction::WriteChunk {
                 transfer_id,
                 entry,
-                data: chunk.data.clone(),
+                data: chunk.data,
             },
         ]
     }
@@ -233,7 +237,7 @@ impl<C: Clock> FileRx<C> {
         }]
     }
 
-    /// `FileError`（源端条目级失败：文件消失/权限/尺寸不符等）→ 软失败可重试。
+    /// `FileError`（源端条目级/整单级失败：文件消失/权限/尺寸不符等）→ 软失败可重试。
     /// 与活动拉取无关的 `transfer_id` 忽略（不断连）。
     pub fn on_error(&mut self, error: &FileError) -> Vec<FileRxAction> {
         let Some(active) = self.active.take() else {
@@ -243,18 +247,34 @@ impl<C: Clock> FileRx<C> {
             self.active = Some(active);
             return Vec::new();
         }
+        if error.entry.is_none() {
+            self.transfer_clock = None;
+            self.transfer_id = None;
+        }
+        let entry = error.entry.or(None);
         vec![entry_failed(
             active.transfer_id,
-            Some(active.entry),
+            entry,
             format!("源端错误（code {}）", error.code.0),
         )]
     }
 
-    /// `FileCancel`（任一侧取消）→ 软失败回收（不断连）。
+    /// `FileCancel`（任一侧取消）→ 软失败回收（不断连）；校验 `transfer_id` 匹配，
+    /// 防止过期 cancel 误杀新传输。
     pub fn on_cancel(&mut self, cancel: &FileCancel) -> Vec<FileRxAction> {
         let Some(active) = self.active.take() else {
+            if self.transfer_id == Some(cancel.transfer_id) {
+                self.transfer_clock = None;
+                self.transfer_id = None;
+            }
             return Vec::new();
         };
+        if cancel.transfer_id != active.transfer_id {
+            self.active = Some(active);
+            return Vec::new();
+        }
+        self.transfer_clock = None;
+        self.transfer_id = None;
         vec![entry_failed(
             active.transfer_id,
             Some(active.entry),
@@ -315,9 +335,6 @@ impl<C: Clock> FileRx<C> {
     }
 }
 
-/// seq 半窗判定阈值（u32 回绕安全，语义同 [`crate::clip_rx`] 的 u16 版）。
-const SEQ_HALF_WINDOW: u32 = 0x8000_0000;
-
 fn violation(reason: impl Into<String>) -> FileRxAction {
     FileRxAction::Violation {
         reason: reason.into(),
@@ -356,7 +373,7 @@ mod tests {
         rx.begin_pull(7, 2, content.len() as u64);
 
         for (seq, part) in content.chunks(10).enumerate() {
-            let actions = rx.on_chunk(&chunk(7, seq as u32, part));
+            let actions = rx.on_chunk(chunk(7, seq as u32, part));
             assert_eq!(
                 actions,
                 vec![
@@ -392,7 +409,7 @@ mod tests {
         let mut rx = FileRx::new(FileRxConfig::default(), TestClock::new());
         assert!(
             matches!(
-                rx.on_chunk(&chunk(1, 0, &[0]))[0],
+                rx.on_chunk(chunk(1, 0, &[0]))[0],
                 FileRxAction::Violation { .. }
             ),
             "未 begin_pull 先 chunk"
@@ -400,14 +417,30 @@ mod tests {
         rx.begin_pull(1, 0, 10);
         assert!(
             matches!(
-                rx.on_chunk(&chunk(2, 0, &[0]))[0],
+                rx.on_chunk(chunk(2, 0, &[0]))[0],
                 FileRxAction::Violation { .. }
             ),
             "transfer 不匹配"
         );
+        // 首块高 seq（>= 0x8000_0000）必须判乱序违规而非重复忽略
+        assert!(
+            matches!(
+                rx.on_chunk(chunk(1, 0x8000_0000, &[0]))[0],
+                FileRxAction::Violation { .. }
+            ),
+            "首块高 seq 应判乱序违规"
+        );
+        // 空 chunk 违规
+        assert!(
+            matches!(
+                rx.on_chunk(chunk(1, 0, &[]))[0],
+                FileRxAction::Violation { .. }
+            ),
+            "空 chunk 应判违规"
+        );
         // 首块正常接受（Ack + WriteChunk）
         assert_eq!(
-            rx.on_chunk(&chunk(1, 0, &[1, 2])),
+            rx.on_chunk(chunk(1, 0, &[1, 2])),
             vec![
                 FileRxAction::SendAck { seq: 0 },
                 FileRxAction::WriteChunk {
@@ -419,14 +452,14 @@ mod tests {
         );
         // 重复 seq 0：去重忽略（无动作、不重复归还信用）
         assert_eq!(
-            rx.on_chunk(&chunk(1, 0, &[1, 2])),
+            rx.on_chunk(chunk(1, 0, &[1, 2])),
             Vec::<FileRxAction>::new(),
             "重复块去重忽略"
         );
         // 跳号（期望 1 收到 2）：违规
         assert!(
             matches!(
-                rx.on_chunk(&chunk(1, 2, &[3]))[0],
+                rx.on_chunk(chunk(1, 2, &[3]))[0],
                 FileRxAction::Violation { .. }
             ),
             "跳号乱序违规"
@@ -434,7 +467,7 @@ mod tests {
         // 违规后状态机不动：期望 seq 1 照常接受（断开由调用方执行）
         assert!(
             matches!(
-                rx.on_chunk(&chunk(1, 1, &[3, 4]))[1],
+                rx.on_chunk(chunk(1, 1, &[3, 4]))[1],
                 FileRxAction::WriteChunk { .. }
             ),
             "违规后合法块照常接受"
@@ -442,7 +475,7 @@ mod tests {
         // 累计超 size（已收 4B，size 10B，来 7B → 11B 超限）
         assert!(
             matches!(
-                rx.on_chunk(&chunk(1, 2, &[0u8; 7]))[0],
+                rx.on_chunk(chunk(1, 2, &[0u8; 7]))[0],
                 FileRxAction::Violation { .. }
             ),
             "累计超条目 size 违规"
@@ -464,7 +497,7 @@ mod tests {
     fn hash_mismatch_fails_entry_softly() {
         let mut rx = FileRx::new(FileRxConfig::default(), TestClock::new());
         rx.begin_pull(1, 0, 4);
-        let _ = rx.on_chunk(&chunk(1, 0, &[1, 2, 3, 4]));
+        let _ = rx.on_chunk(chunk(1, 0, &[1, 2, 3, 4]));
         let actions = rx.on_end(&FileEnd {
             transfer_id: 1,
             entry: 0,
@@ -476,7 +509,7 @@ mod tests {
         );
     }
 
-    /// FileError / FileCancel：软失败回收（可重试，不断连）。
+    /// FileError / FileCancel：软失败回收（可重试，不断连）；不匹配 transfer_id 的 cancel 忽略。
     #[test]
     fn source_error_and_cancel_are_soft() {
         let mut rx = FileRx::new(FileRxConfig::default(), TestClock::new());
@@ -492,6 +525,9 @@ mod tests {
         assert!(rx.active().is_none());
 
         rx.begin_pull(1, 1, 10);
+        // 过期/不匹配的 cancel 不得误杀活动传输
+        assert!(rx.on_cancel(&FileCancel { transfer_id: 99 }).is_empty());
+        assert!(rx.active().is_some());
         assert!(matches!(
             rx.on_cancel(&FileCancel { transfer_id: 1 })[0],
             FileRxAction::EntryFailed { .. }
@@ -505,7 +541,7 @@ mod tests {
         let clock = TestClock::new();
         let mut rx = FileRx::new(FileRxConfig::default(), clock.clone());
         rx.begin_pull(1, 0, 10);
-        let _ = rx.on_chunk(&chunk(1, 0, &[0; 4]));
+        let _ = rx.on_chunk(chunk(1, 0, &[0; 4]));
 
         clock.advance(FILE_IDLE_TIMEOUT_MS - 1);
         assert!(rx.on_tick().is_empty(), "未到期不清理");
@@ -539,7 +575,7 @@ mod tests {
     fn begin_pull_supersedes_previous_stream() {
         let mut rx = FileRx::new(FileRxConfig::default(), TestClock::new());
         rx.begin_pull(1, 0, 10);
-        let _ = rx.on_chunk(&chunk(1, 0, &[0; 4]));
+        let _ = rx.on_chunk(chunk(1, 0, &[0; 4]));
         rx.begin_pull(1, 0, 10); // 重试同一条目：旧流直接被顶掉
         assert_eq!(
             rx.active(),
@@ -548,7 +584,7 @@ mod tests {
         );
         // 新流 seq 从 0 重新计数
         assert!(matches!(
-            rx.on_chunk(&chunk(1, 0, &[1, 2]))[1],
+            rx.on_chunk(chunk(1, 0, &[1, 2]))[1],
             FileRxAction::WriteChunk { .. }
         ));
     }

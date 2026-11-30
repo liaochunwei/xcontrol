@@ -400,6 +400,18 @@ pub fn fingerprint_content(content: &ClipboardContent) -> ContentFingerprint {
     fingerprint_bytes(&content_fingerprint_input(content))
 }
 
+/// 直接由已解码 RGBA 像素计算单图片内容指纹（与 [`fingerprint_content`] 的
+/// `image_png` 分支逐字节等价，避免 `write_image_png` 写入路径二次解码 PNG）。
+#[must_use]
+pub fn fingerprint_rgba_image(width: u32, height: u32, rgba: &[u8]) -> ContentFingerprint {
+    let part = png_codec::rgba_canonical_fingerprint_input(width, height, rgba);
+    let mut out = Vec::with_capacity(1 + 4 + part.len());
+    out.push(2u8);
+    out.extend_from_slice(&u32::try_from(part.len()).unwrap_or(u32::MAX).to_be_bytes());
+    out.extend_from_slice(&part);
+    fingerprint_bytes(&out)
+}
+
 // ============================================================
 // 回声抑制（docs/04 §5 防线 1 + 防线 3；防线 2 在协议层 ClipAnnounce.origin_*）
 // ============================================================

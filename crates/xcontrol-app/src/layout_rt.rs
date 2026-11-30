@@ -104,7 +104,7 @@ pub fn install_slave_screen_map<C: xcontrol_core::clock::Clock>(
         let local_id = index as ScreenId;
         if index >= local_count {
             tracing::warn!(target: "session::rt", peer_id,
-                "布局条目越出本机屏数（{local_count}），不映射（该 id 帧按未映射直通）");
+                "layout entry exceeds local display count ({local_count}); passing through");
             break;
         }
         session.map_peer_screen(peer_id, local_id);
@@ -156,20 +156,20 @@ pub fn handle_layout_notices<C: xcontrol_core::clock::Clock>(
                         session.peer_name(),
                         config,
                     );
-                    tracing::info!(target: "session::rt",
+                    tracing::debug!(target: "session::rt",
                         screens = plan.layout.len(),
                         slaves = plan.slave_targets.len(),
-                        "主控布局已装配（本机 + 从机屏，ScreenId 全局空间）");
+                        "host screen layout built");
                     session.set_layout(plan.layout);
                     slave_targets = plan.slave_targets;
                     followups = run_publish(session);
                 }
             }
             SessionAction::Notice(Notice::LayoutReceived { screens }) => {
-                tracing::info!(target: "session::rt", screens,
-                    "收到主控布局：安装 ScreenId → 本机屏映射表（docs/02 §4.2）");
+                tracing::debug!(target: "session::rt", screens,
+                    "received host screen layout");
                 let installed = install_slave_screen_map(session, identity.instance_id);
-                tracing::debug!(target: "session::rt", installed, "映射表条目安装完成");
+                tracing::debug!(target: "session::rt", installed, "screen mapping table installed");
             }
             _ => {}
         }
@@ -197,9 +197,9 @@ pub fn rebuild_and_publish<C: xcontrol_core::clock::Clock>(
         session.peer_name(),
         config,
     );
-    tracing::info!(target: "session::rt", screens = plan.layout.len(),
+    tracing::debug!(target: "session::rt", screens = plan.layout.len(),
         slaves = plan.slave_targets.len(),
-        "布局配置变更：重装配并重新下发（docs/06 §4.1 layout 段生效时点）");
+        "rebuilt and republished screen layout");
     session.set_layout(plan.layout);
     (run_publish(session), plan.slave_targets)
 }
@@ -215,7 +215,7 @@ fn run_publish<C: xcontrol_core::clock::Clock>(
         Ok(actions) => actions,
         Err(error) => {
             tracing::warn!(target: "session::rt", %error,
-                "PublishLayout 被状态机拒绝（协商未完成或已断开；握手/下会话重试）");
+                "PublishLayout rejected by session state");
             Vec::new()
         }
     }

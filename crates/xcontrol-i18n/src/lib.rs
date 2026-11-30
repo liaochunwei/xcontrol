@@ -106,14 +106,33 @@ pub fn tr_with(key: &'static str, lang: Lang) -> &'static str {
     key
 }
 
-/// 带占位符替换的文案（`{name}` → args 对应值；简单顺序替换，无转义语义）。
+/// 带占位符替换的文案（`{name}` → args 对应值；单遍扫描替换，避免参数值中
+/// 含 `{other}` 触发二次替换）。
 #[must_use]
 pub fn trf(key: &'static str, args: &[(&str, &str)]) -> String {
-    let mut text = tr(key).to_owned();
-    for (name, value) in args {
-        text = text.replace(&format!("{{{name}}}"), value);
+    let template = tr(key);
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            out.push('{');
+            rest = after_open;
+            break;
+        };
+        let placeholder = &after_open[..close];
+        if let Some((_, value)) = args.iter().find(|(name, _)| *name == placeholder) {
+            out.push_str(value);
+        } else {
+            out.push('{');
+            out.push_str(placeholder);
+            out.push('}');
+        }
+        rest = &after_open[close + 1..];
     }
-    text
+    out.push_str(rest);
+    out
 }
 
 // —— 文案表（zh-CN 完整 + en 全量；key 按命名空间字母序排列便于对照）——
@@ -160,7 +179,7 @@ const ZH: &[(&str, &str)] = &[
     ("clipboard.formats_hint", "同步格式（改动下会话生效）"),
     (
         "clipboard.intro",
-        "主控复制的内容自动同步到工作机（文本/图片，格式见下）。改动**下会话生效**。",
+        "主控复制的内容自动同步到工作机（文本/图片，格式见下）。改动下会话生效。",
     ),
     (
         "clipboard.max_hint",
@@ -230,11 +249,40 @@ const ZH: &[(&str, &str)] = &[
     ("hotkeys.back_to_host", "回主控"),
     (
         "hotkeys.intro",
-        "在主控上全局生效的快捷键：切换目标、回主控、暂停/恢复共享。组合键形如 Ctrl+Alt+Right（修饰键 + 主键）。热键两端本地注册，命中即本地处理、不转发对端。改动**即时生效**（运行中会话热键表热替换；win/x11 平台注册随改动重建）。",
+        "在主控上全局生效的快捷键：切换目标、回主控、暂停/恢复共享。组合键形如 Ctrl+Alt+Right（修饰键 + 主键）。热键两端本地注册，命中即本地处理、不转发对端。改动即时生效（运行中会话热键表热替换；win/x11 平台注册随改动重建）。",
     ),
     ("hotkeys.next", "切到下一台"),
     ("hotkeys.pause", "暂停/恢复共享"),
     ("hotkeys.prev", "切到上一台"),
+    ("hotkeys.receive_files", "接收文件"),
+    ("hotkeys.reset_defaults", "恢复默认"),
+    ("hotkeys.save_all", "保存全部"),
+    ("hotkeys.section_all", "快捷键绑定"),
+    ("hotkeys.section_client", "工作机快捷键"),
+    (
+        "hotkeys.client_intro",
+        "在当前工作机或受控状态下生效的快捷键：支持一键接收对端已复制的文件与暂停/恢复共享，改动即时生效。",
+    ),
+    ("clipboard.preset_off", "关闭"),
+    ("clipboard.section_sync", "同步策略"),
+    ("clipboard.section_formats", "允许的剪贴板格式"),
+    (
+        "file.confirm_threshold_hint",
+        "文件传输超过确认阈值：请再次点击或按下接收快捷键开始传输",
+    ),
+    ("general.section_appearance", "外观与语言"),
+    ("general.section_system", "系统与日志"),
+    ("general.section_security", "连接安全"),
+    ("status.section_connection", "连接状态"),
+    ("status.section_diagnostics", "运行统计"),
+    ("status.receive_files", "接收文件"),
+    ("log.filter_all", "全部"),
+    ("log.filter_warn", "警告+"),
+    ("log.filter_error", "仅错误"),
+    ("log.lines_count", "共 {n} 行"),
+    ("log.empty", "暂无匹配的日志记录"),
+    ("about.section_info", "版本信息"),
+    ("about.section_maintenance", "日志维护"),
     ("label.clipboard_format", "剪贴板格式"),
     ("label.clipboard_max", "剪贴板上限"),
     ("label.clipboard_scope", "剪贴板范围"),
@@ -277,8 +325,9 @@ const ZH: &[(&str, &str)] = &[
     ),
     (
         "layout.intro",
-        "定义工作机屏幕相对主控屏幕的方位（上/下/左/右），决定光标移出屏幕时的切换方向——双向生效：主控滑向工作机、工作机滑出外侧缘回主控，均按此方位路由。本机屏幕由运行时自动检测（只读）。改动落盘后**主控会话内即时重新下发布局**（未协商时下个会话握手生效）。",
+        "定义工作机屏幕相对主控屏幕的方位（上/下/左/右），决定光标移出屏幕时的切换方向——双向生效：主控滑向工作机、工作机滑出外侧缘回主控，均按此方位路由。本机屏幕由运行时自动检测（只读）。改动落盘后主控会话内即时重新下发布局（未协商时下个会话握手生效）。",
     ),
+    ("layout.local_screen_item", "{name}（{index}）"),
     ("layout.local_screens", "本机屏幕（自动检测）"),
     (
         "layout.no_entries",
@@ -336,7 +385,7 @@ const ZH: &[(&str, &str)] = &[
     ("mapping.func_keys_title", "功能键映射"),
     (
         "mapping.intro",
-        "把主控发来的按键改写为本机注入的按键（映射在工作机侧生效）。改动落盘后**即时生效**（运行中会话的映射规则热替换，docs/06 §4.1）。",
+        "把主控发来的按键改写为本机注入的按键（映射在工作机侧生效）。改动落盘后即时生效（运行中会话的映射规则热替换，docs/06 §4.1）。",
     ),
     ("mapping.modifier", "修饰键 {mod}"),
     ("mapping.no_rules", "（无自定义规则）"),
@@ -606,7 +655,7 @@ const EN: &[(&str, &str)] = &[
     ),
     (
         "clipboard.intro",
-        "Content copied on the host is synced to this machine automatically (text/image; formats below). Changes take effect **in the next session**.",
+        "Content copied on the host is synced to this machine automatically (text/image; formats below). Changes take effect in the next session.",
     ),
     (
         "clipboard.max_hint",
@@ -697,11 +746,40 @@ const EN: &[(&str, &str)] = &[
     ("hotkeys.back_to_host", "Back to host"),
     (
         "hotkeys.intro",
-        "Global hotkeys effective on the host: switch target, back to host, pause/resume sharing. Combos look like Ctrl+Alt+Right (modifiers + main key). Hotkeys are registered locally on both ends; a hit is handled locally and never forwarded. Changes take effect **immediately** (the running session hot-swaps the hotkey table; win/x11 platform registrations are rebuilt on change).",
+        "Global hotkeys effective on the host: switch target, back to host, pause/resume sharing. Combos look like Ctrl+Alt+Right (modifiers + main key). Hotkeys are registered locally on both ends; a hit is handled locally and never forwarded. Changes take effect immediately (the running session hot-swaps the hotkey table; win/x11 platform registrations are rebuilt on change).",
     ),
     ("hotkeys.next", "Next machine"),
     ("hotkeys.pause", "Pause/resume sharing"),
     ("hotkeys.prev", "Previous machine"),
+    ("hotkeys.receive_files", "Receive files"),
+    ("hotkeys.reset_defaults", "Reset defaults"),
+    ("hotkeys.save_all", "Save all"),
+    ("hotkeys.section_all", "Shortcut bindings"),
+    ("hotkeys.section_client", "Client shortcuts"),
+    (
+        "hotkeys.client_intro",
+        "Shortcuts active on this client (and while controlled by the host): pull copied files from peer or toggle pause. Changes take effect immediately.",
+    ),
+    ("clipboard.preset_off", "Off"),
+    ("clipboard.section_sync", "Sync behavior"),
+    ("clipboard.section_formats", "Allowed clipboard formats"),
+    (
+        "file.confirm_threshold_hint",
+        "File transfer exceeds confirmation threshold: trigger Receive Files once more to start",
+    ),
+    ("general.section_appearance", "Appearance & language"),
+    ("general.section_system", "System & logging"),
+    ("general.section_security", "Connection security"),
+    ("status.section_connection", "Connection"),
+    ("status.section_diagnostics", "Diagnostics"),
+    ("status.receive_files", "Receive files"),
+    ("log.filter_all", "All"),
+    ("log.filter_warn", "Warn+"),
+    ("log.filter_error", "Errors"),
+    ("log.lines_count", "{n} lines"),
+    ("log.empty", "No matching log entries"),
+    ("about.section_info", "Application"),
+    ("about.section_maintenance", "Log maintenance"),
     ("label.clipboard_format", "Clipboard formats"),
     ("label.clipboard_max", "Clipboard size limit"),
     ("label.clipboard_scope", "Clipboard scope"),
@@ -744,8 +822,9 @@ const EN: &[(&str, &str)] = &[
     ),
     (
         "layout.intro",
-        "Define where each client screen sits relative to the host screens (above/below/left/right); this decides the cursor switch direction — in both directions: host to client at the shared edge, and client back to host across the client's outer edge. Local screens are auto-detected by the runtime (read-only). Changes are saved and **re-published immediately within a host session** (on the next handshake if not negotiated).",
+        "Define where each client screen sits relative to the host screens (above/below/left/right); this decides the cursor switch direction — in both directions: host to client at the shared edge, and client back to host across the client's outer edge. Local screens are auto-detected by the runtime (read-only). Changes are saved and re-published immediately within a host session (on the next handshake if not negotiated).",
     ),
+    ("layout.local_screen_item", "{name} ({index})"),
     ("layout.local_screens", "Local screens (auto-detected)"),
     (
         "layout.no_entries",
@@ -809,7 +888,7 @@ const EN: &[(&str, &str)] = &[
     ("mapping.func_keys_title", "Functional-key mapping"),
     (
         "mapping.intro",
-        "Rewrite keys arriving from the host into the keys injected on this machine (mapping applies on the client side). Changes take effect **immediately** (the running session hot-swaps mapping rules; see docs/06 §4.1).",
+        "Rewrite keys arriving from the host into the keys injected on this machine (mapping applies on the client side). Changes take effect immediately (the running session hot-swaps mapping rules; see docs/06 §4.1).",
     ),
     ("mapping.modifier", "modifier {mod}"),
     ("mapping.no_rules", "(no custom rules)"),

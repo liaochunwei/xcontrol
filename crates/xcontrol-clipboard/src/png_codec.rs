@@ -86,7 +86,10 @@ pub fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8
 /// # Errors
 /// [`ClipboardError::ImageFormat`]：PNG 解析失败 / 边长超防线上限 / 色型不支持。
 pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ClipboardError> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    let limits = png::Limits {
+        bytes: MAX_DECODE_BYTES,
+    };
+    let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(png_bytes), limits);
     // 变换须在 Decoder 上设置（png 0.18：Reader 无 set_transformations——
     // 归一化是解码前置参数，read_info 产出 Reader 时已固化）。
     decoder.set_transformations(NORMALIZE_TO_8BIT);
@@ -105,6 +108,19 @@ pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Clipb
             ),
         });
     }
+    let rgba_bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| ClipboardError::ImageFormat {
+            reason: format!("PNG RGBA 尺寸计算溢出（{width}x{height}）"),
+        })?;
+    if rgba_bytes > MAX_DECODE_BYTES as u64 {
+        return Err(ClipboardError::ImageFormat {
+            reason: format!(
+                "PNG 解码后 RGBA 体积 {rgba_bytes}B 超防线 {MAX_DECODE_BYTES}B（解压炸弹防御）"
+            ),
+        });
+    }
     let mut buffer = Vec::new();
     // png 0.18 的 next_frame 要求调用方**预分配足额缓冲**（0.17 起的 API 变化：
     // buf.len() < output_buffer_size 直接报 ImageBufferSize 参数错）——按变换后
@@ -114,6 +130,13 @@ pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Clipb
         .ok_or(ClipboardError::ImageFormat {
             reason: "PNG 输出缓冲尺寸计算溢出（尺寸异常）".into(),
         })?;
+    if output_len > MAX_DECODE_BYTES {
+        return Err(ClipboardError::ImageFormat {
+            reason: format!(
+                "PNG 输出缓冲 {output_len}B 超防线 {MAX_DECODE_BYTES}B（解压炸弹防御）"
+            ),
+        });
+    }
     buffer.resize(output_len, 0);
     match reader.next_frame(&mut buffer) {
         Ok(info) => {
@@ -145,6 +168,10 @@ pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Clipb
 /// 像素缓冲前即拒——防止头部合法、像素流放大的内存 DoS，docs/04 §6 资源纪律）。
 pub const MAX_DECODE_DIMENSION: u32 = 65_535;
 
+/// 解码后 RGBA 像素总字节上限：64 MiB（覆盖 5K 5120×2880 ≈ 59 MiB 截图；
+/// 防止如 65535×65535 畸形 PNG 触发 ~17 GiB OOM 解压炸弹，docs/04 §6）。
+pub const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
+
 /// 图片指纹规范形输入（docs/04 §5 防线 1 图片扩展的判据字节）。
 ///
 /// 布局：`b"XCLIP-IMG" + width(u32 BE) + height(u32 BE) + rgba`——魔数隔离
@@ -152,7 +179,7 @@ pub const MAX_DECODE_DIMENSION: u32 = 65_535;
 /// [`crate::fingerprint_bytes`] 对本输出取 blake3 短哈希即图片内容指纹。
 #[must_use]
 pub fn rgba_canonical_fingerprint_input(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + 8 + rgba.len());
+    let mut out = Vec::with_capacity(9 + 8 + rgba.len());
     out.extend_from_slice(b"XCLIP-IMG");
     out.extend_from_slice(&width.to_be_bytes());
     out.extend_from_slice(&height.to_be_bytes());
@@ -368,5 +395,43 @@ mod tests {
             fingerprint_bytes(&rgba_canonical_fingerprint_input(width, height + 1, &rgba)),
             "宽高参与哈希（同像素不同尺寸不碰撞）"
         );
+    }
+
+    #[test]
+    fn rejects_decompression_bomb_before_allocating() {
+        // 构造一个只改了 IHDR 宽高的 10000x10000 RGBA PNG 头（~400 MiB > MAX_DECODE_BYTES）。
+        let mut png = encode_rgba_to_png(&[255, 0, 0, 255], 1, 1).expect("编码");
+        // PNG 布局：8B 签名 + 4B IHDR len + 4B "IHDR" + 4B width + 4B height + 5B 其余 + 4B CRC
+        png[16..20].copy_from_slice(&10_000u32.to_be_bytes());
+        png[20..24].copy_from_slice(&10_000u32.to_be_bytes());
+        // 重算 IHDR CRC（含 "IHDR" + 13B 数据 = bytes 12..29）
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in &png[12..29] {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc ^= 0xFFFF_FFFF;
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+
+        let err = decode_png_to_rgba(&png).unwrap_err();
+        assert!(matches!(err, ClipboardError::ImageFormat { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn fingerprint_rgba_image_matches_fingerprint_content() {
+        let (width, height, rgba) = sample_rgba();
+        let png = encode_rgba_to_png(&rgba, width, height).expect("编码");
+        let via_content = crate::fingerprint_content(&crate::ClipboardContent {
+            image_png: Some(png),
+            ..crate::ClipboardContent::default()
+        });
+        let direct = crate::fingerprint_rgba_image(width, height, &rgba);
+        assert_eq!(direct, via_content);
     }
 }

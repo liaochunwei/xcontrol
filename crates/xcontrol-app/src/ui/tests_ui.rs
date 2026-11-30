@@ -980,3 +980,48 @@ fn log_page_scrolls_and_follows_bottom(cx: &mut TestAppContext) {
     })
     .expect("window alive");
 }
+
+/// 热键页在工作机端可达：修改「接收文件」快捷键 → 保存全部落盘 → 恢复默认还原。
+#[gpui_kit::test]
+fn hotkeys_page_updates_receive_files_and_resets_defaults(cx: &mut TestAppContext) {
+    let dir = TempDir::new("hotkeys-receive-files");
+    let config_path = dir.path().join("config.toml");
+    let config = Config::default();
+    xcontrol_config::save(&config, &config_path).expect("seed config");
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let core = CoreHandle::new(tx);
+    let bus = bus_with_role(Role::Client);
+
+    let (handle, view) = open_settings(
+        cx,
+        &config,
+        Some(config_path.clone()),
+        Some(dir.path().to_path_buf()),
+        false,
+        core,
+        bus,
+    );
+    cx.update_window(handle, |_, window, cx| {
+        nav_to(window, "全局热键", &view, cx);
+        // 第 0 槽 = receive_files
+        let input = view.read(cx).hotkeys.inputs[0].clone();
+        input.update(cx, |state, cx| {
+            state.set_value("Ctrl+Alt+F", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("hotkey-save-all", cx);
+        window.render_frame(cx);
+
+        let saved = xcontrol_config::load(&config_path).expect("reload config");
+        assert_eq!(saved.hotkeys.receive_files, "Ctrl+Alt+F");
+
+        window.click("hotkey-reset-defaults", cx);
+        window.render_frame(cx);
+        let reset = xcontrol_config::load(&config_path).expect("reload reset config");
+        assert_eq!(
+            reset.hotkeys.receive_files,
+            xcontrol_config::DEFAULT_HOTKEY_RECEIVE_FILES
+        );
+    })
+    .expect("window alive");
+}

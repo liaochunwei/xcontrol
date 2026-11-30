@@ -103,4 +103,3 @@ if ($Uninstall) {
 Write-Host ''
 Write-Host '提醒：规则仅在"专用网络"Profile 生效——确认本机网卡网络位置为专用网络（docs/02 §2.3）。'
 Write-Host '验证规则：Get-NetFirewallRule -DisplayName "XControl*" | Format-Table DisplayName,Enabled,Direction,Profile'
-﻿

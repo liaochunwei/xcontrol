@@ -1168,6 +1168,18 @@ pub struct WinHotkeySource {
     worker: Option<JoinHandle<()>>,
 }
 
+// 手写 Debug（app 的 PlatformHotkeySource derive 需要；只投影可读面：
+// 事件接收端 + 泵线程 id + 工作线程存活性，与 X11HotkeySource 对称）。
+impl std::fmt::Debug for WinHotkeySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WinHotkeySource")
+            .field("receiver", &self.receiver)
+            .field("thread_id", &self.thread_id)
+            .field("worker_alive", &self.worker.is_some())
+            .finish()
+    }
+}
+
 /// 注册线程的就绪载荷：`Ok(线程 id)` 或 `Err(原因)`。
 type HotkeyReadyPayload = Result<u32, String>;
 

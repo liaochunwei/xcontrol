@@ -195,3 +195,18 @@
 用户装 DMG 后复制文件无托盘菜单——排查：Mac 安装版正常监听 + 活跃连接，但协商 **minor=1**（文件域门控全关）。对端 192.168.1.62 = 工作机 wlan0，跑的是 **11-25 旧 deb**（/usr/bin/xcontrol-app，systemd 用户服务）。用户确认不用 deb → 打新 AppImage + 直接跑 target/release 同源二进制（systemd-run --user 托管）。端到端验证：minor=2、文件通道就绪、announce→pending 全链路 ✓。
 
 **踩坑三个**：①AppImage runtime 下载抖动 → 本机 curl + `--runtime-file` 打包；②systemd-run `--setenv` 不传则无 Wayland 环境静默退场；③AppImageLauncher binfmt 拦截无头启动卡死（unit active 无进程）。修复要点：`pkill -x` 清旧实例 + reset-failed 清卡死单元。教训已回写 platform-code.md #5/#6。
+
+## 2026-11-30 全仓审计清剿 + 现代设置界面 + 接收文件快捷键 + 日志英文降噪
+
+**结果**：分支 `feat/11-30-audit-fixes-ui-hotkey-logs`，任务 `11-30-audit-fixes-ui-hotkey-logs`（已完成并归档；macOS 本地 `nightly fmt` / `xtask check-deps` / 全特性 `clippy -D warnings` / 全量单测与 15 项 GPUI UI 测试全绿，Linux Wayland 真机修复 `WaylandWatcher` `Mutex<Receiver>` 的 `Sync` 约束并重新打包实测通过）。
+
+1. **真机剪贴板根因与全仓审计修复**：
+   - 定位并修复 macOS 主端复制文本/图片对 Linux Wayland 工作机无反应的真机 bug：`xcontrol-clipboard/src/platform/macos.rs` 的 `read_file_urls` 对非文件 URL 返回了 `Ok(Some(vec![]))`，导致 `clip_rt` 误判“剪贴板由文件域接管”而跳过全部文本/图片同步；补齐 `autoreleasepool`、`ConcealedType` 隐私过滤、`pasteboard_gate()` 全覆盖与 PNG 炸弹上限。
+   - 修复协议/核心/文件通道 5 处目录传输缺陷与 `FileRefRx::invalidate` 去重清空；加固 `xcontrol-net` 零额外分配加解密、取消安全收发、单字节滑窗重同步、并发握手上限与无锁异步 Argon2id；加固配置校验、常量时间安全码与原子落盘、全平台注入器 `Drop` 释键及 MSI/AppImage/DMG 打包脚本与 CI；将 `session.rs`、`session_rt.rs`、`wayland.rs` 拆分为清晰子模块目录，并移除 `Message::encode_frame_into` 中间 `Vec` 分配。
+2. **设置界面现代化与 `Receive Files` 全局快捷键**：
+   - 新增 `ui/kit.rs` 分组卡片/徽章/键帽/状态灯/Toast 原语，升级侧栏（品牌 + 实时状态灯 + Lucide 图标）、内容区垂直滚动、状态英雄卡、剪贴板分段范围与 MB 预设档位、日志页级别筛选与目录/清空工具栏；
+   - 新增 `hotkeys.receive_files`（默认 `Ctrl+Alt+V`，向后兼容旧 TOML），向工作机开放热键页与路由，主控受控态自动转发该快捷键至受控工作机触发拉取（单一快捷键始终拉取到当前光标所在端）。
+3. **运行时日志全英文与 `INFO` 降噪**：
+   - 全仓非测试 `tracing::*` 日志统一为简洁结构化英文（中文运行时日志归零，UI/托盘文案仍保持 `xcontrol-i18n` 双语），非测试 `info!` 由 204 处精简至 58 处（约降噪 72%）。
+
+**教训与规范同步**：已补齐 `docs/{02,03,06,08}` 事实源与 `.trellis/spec/{rust-core/logging-targets,rust-core/architecture-rules,rust-platform/ui-tray,rust-platform/platform-code}.md` 规则卡；后续任何跨模块改造务必先 `task.py create` / `add-context` / `start` 建单再动手写代码。
